@@ -1,9 +1,33 @@
 # -*- coding: utf-8 -*-
 """
-あかり（サンクチュアリAIエージェント）― 改良版（改良第3版）
+あかり（サンクチュアリAIエージェント）― 改良版（改良第5版）
   旧称「AISエージェント（試作）」から改名（2026-12-18、軍師が命名）。
+  改良第5版の変更点（2026-12-19、代表の指示による対策の実施）:
+  1. 出典引きの強化：材料がある時は、数値照合に加えて「内容照合」
+     （答えの内容語が材料と重なるか）も点検し、材料と全く重ならない
+     答えは出さず材料を示す形に替える。生成が全て止まった時も、
+     材料が引けていれば、答えの代わりに材料を出典つきで示す
+     （material_only）。芯の結論に混ざる段の内部名の見出しは、
+     出す前に取り除く。
+  2. 「分からない」の答えに、次の一手の一言を添える。
+  改良第4版の変更点（2026-12-18、代表の指示「完成に向けて、
+  お願いします」と「無料の大規模モデルと組み合わせる形でも良い。
+  選択は軍師に任せる」による）:
+  1. 答えの誤りへの備え（守り）：材料が引けない事実の質問には
+     生成で埋めず「分からない」と返す。材料がある時は、答えに
+     含まれる数値が材料に在るかを照合し、確認できない数値が
+     混ざった答えは出さず、材料をそのまま示す形に替える。
+  2. 背景への段階的接続の第1段：知識の引きに「要点層」
+     （日本語版カプセルの要点層、700記事）を加え、点検の層に
+     出典点検係に加えて上の数値照合を置いた。
+  3. 無料の大規模モデルとの組み合わせを正式な形にした：回線が
+     ある所では、既存の無料経路連装（会話ソフトウェアと共通の
+     ConversationEngine。Gemini／Groq／OpenRouter／Cloudflare の
+     無料の大規模モデル）を追加連装として使う。重ねては作らない。
+     ただし材料の無い事実の質問は、大規模モデルでも出典を
+     示せないため、追加連装でも答えず「分からない」に寄せる。
   改良第3版の変更点は、モデル枠（土台の手元モデルを、指定で
-  差し替えられる仕組み）の追加。それ以外の形は第2版のまま。
+  差し替えられる仕組み）の追加。
 
 位置づけ:
   サンクチュアリAI（~/workspace/shared-llm/shared_llm.py、v0.2.0、
@@ -106,9 +130,9 @@ JST = timezone(timedelta(hours=9))
 
 NAME = "あかり（サンクチュアリAIエージェント）"
 LINEAGE = ("サンクチュアリAIエージェント改良版"
-           "（本家 shared_llm v0.2.0 の実働側の改良・改良第3版）")
+           "（本家 shared_llm v0.2.0 の実働側の改良・改良第5版）")
 FORM = "AIエンジン多連装型（芯＝思考推論エンジン多連装型）"
-VERSION = "0.3.0"
+VERSION = "0.5.0"
 
 DEFAULT_LOG = os.path.join(HERE, "data", "history.jsonl")
 
@@ -199,6 +223,10 @@ def heuristic_titles(question):
         cands.append(q)
     segs = [s for s in re.split(f"[{_PARTICLES}]", q) if len(s) >= 2]
     for s in sorted(segs, key=len, reverse=True):
+        # 「何キロ」「何人」などの疑問の量り言葉は主題ではないので候補にしない
+        if re.match(r"^何(キロ|メートル|センチ|ミリ|グラム|人|個|枚|本|匹|"
+                    r"歳|年|月|日|時|分|秒|円|度|回|番|位|％|パーセント)", s):
+            continue
         if s not in cands:
             cands.append(s)
     return cands[:3]
@@ -270,18 +298,31 @@ class LocalCapsuleSearch:
                 res = win.lookup(t)
             except Exception:
                 continue
-            tried.append({"title": t, "status": res.get("status", "error")})
             if res.get("status") == "found":
                 source = res.get("source") or {}
+                title = source.get("article_title", t)
+                # 関係の薄い記事の掴み損ないを防ぐ：引けた題名が、質問の
+                # 主題（候補）と重なる時だけ材料にする。重ならない物は
+                # 「引けた」と扱わない（例：「何キロ」の問いに漫画の
+                # 題名が部分一致で当たる事故への備え）。
+                relevant = (title in question
+                            or any(len(c) >= 2 and (c in title or title in c)
+                                   for c in candidates))
+                if not relevant:
+                    tried.append({"title": t, "status": "skipped_irrelevant"})
+                    continue
+                tried.append({"title": t, "status": "found"})
                 return {
                     "status": "found", "kind": "capsule", "window": "local",
                     "candidates": candidates, "tried": tried,
-                    "title": source.get("article_title", t),
+                    "title": title,
                     "excerpt": res.get("excerpt", ""),
                     "source": source,
                     "citation": capsule_api_mod.make_citation(source),
                 }
-        if tried and all(t["status"] == "not_found" for t in tried):
+            tried.append({"title": t, "status": res.get("status", "error")})
+        if tried and all(t["status"] in ("not_found", "skipped_irrelevant")
+                         for t in tried):
             diagnosis = ("知識の不足（試した候補は全て、手元のカプセルに"
                          "該当の記事がありませんでした）")
         elif any(t["status"] == "error" for t in tried):
@@ -314,7 +355,7 @@ class TextbookSearch:
                 self._chapters = json.load(f)
         return self._chapters
 
-    def search(self, question, min_shared=4):
+    def search(self, question, min_shared=4, min_head=2):
         try:
             chapters = self._load_chapters()
         except Exception as e:
@@ -325,7 +366,12 @@ class TextbookSearch:
         for ch in chapters:
             head = (ch.get("bookTitle", "") + ch.get("chapterTitle", "")
                     + ch.get("chapterTitle", ""))
-            score = (len(qg & _grams(head)) * 3
+            head_score = len(qg & _grams(head))
+            # 題との重なりが無い章は、本文の共通語だけで当たっても
+            # 材料にしない（第5版：当たり外れへの備え。要点層と同じ考え方）
+            if head_score < min_head:
+                continue
+            score = (head_score * 3
                      + len(qg & _grams(ch.get("text", ""))))
             if score > best_score:
                 best, best_score = ch, score
@@ -341,6 +387,204 @@ class TextbookSearch:
                 "excerpt": (best.get("text", "") or "")[:800],
                 "citation": citation,
                 "score": best_score}
+
+
+# ---------------------------------------------------------------------------
+# 知識の引き（オフライン）：日本語版カプセルの要点層（第4版で追加）
+# ---------------------------------------------------------------------------
+POINTS_PATH = os.environ.get(
+    "AIS_POINTS_PATH",
+    os.path.join(WS, "haruka-server", "jawiki_points.json"))
+
+
+class PointsSearch:
+    """日本語版カプセルの要点層（教育向け700記事の要点＋冒頭）を引く。
+
+    ハルカの増幅ブースターで作られた要点層（jawiki_points.json）を、
+    あかり側でも引けるようにした物（背景接続の第1段）。各記事には
+    出典（記事名／Zカプセル日本語版／DOI）が付いている。まずタイトル
+    候補の一致を試し、次にタイトル・要点・冒頭とのグラム照合で引く。
+    関係の薄い記事を掴まないよう、タイトルとの重なりが無い物は
+    当たりにしない。
+    """
+
+    def __init__(self, path=POINTS_PATH):
+        self.path = path
+        self._entries = None
+        self._by_title = None
+
+    def _load(self):
+        if self._entries is None:
+            with open(self.path, encoding="utf-8") as f:
+                self._entries = json.load(f)
+            self._by_title = {e.get("title", ""): e for e in self._entries}
+        return self._entries
+
+    def _hit(self, entry, via, score=None):
+        points = "、".join(entry.get("points") or [])
+        excerpt = (entry.get("lead", "") or "")[:700]
+        if points:
+            excerpt = (excerpt + "\n要点: " + points)[:900]
+        return {"status": "found", "kind": "points", "window": "local",
+                "title": entry.get("title", ""), "excerpt": excerpt,
+                "citation": entry.get("source", ""),
+                "via": via, "score": score}
+
+    def search(self, question):
+        try:
+            entries = self._load()
+        except Exception as e:
+            return {"status": "error", "kind": "points",
+                    "reason": str(e)[:200]}
+        for t in heuristic_titles(question):
+            e = self._by_title.get(t)
+            if e is not None:
+                return self._hit(e, via="title")
+        qg = _grams(question)
+        best, best_score, best_title = None, 0, 0
+        for e in entries:
+            tg = _grams(e.get("title", ""))
+            title_score = len(qg & tg)
+            score = (title_score * 4
+                     + len(qg & _grams(" ".join(e.get("points") or [])))
+                     + min(len(qg & _grams(e.get("lead", ""))), 20))
+            if score > best_score:
+                best, best_score, best_title = e, score, title_score
+        if best is None or best_score < 8 or best_title < 2:
+            return {"status": "not_found", "kind": "points",
+                    "diagnosis": "知識の不足（要点層に近い記事がありませんでした）"}
+        return self._hit(best, via="grams", score=best_score)
+
+
+# ---------------------------------------------------------------------------
+# 守り：答えの誤りへの備え（第4版で追加）
+# ---------------------------------------------------------------------------
+# 線引き：
+# - 出典つきで返せる範囲＝手元の材料（カプセル／要点層／教科書、または
+#   追加連装のカプセル引き）が引けていて、答えの数値が材料で照合できる時。
+# - 返せない範囲＝材料が引けていないのに、数値・日付・固有名詞などの
+#   事実を問う質問。生成で埋めず「分からない」と返す（追加連装の
+#   大規模モデルでも、出典を示せない事実は同じ扱いにする）。
+# - 事実を問わない相談・雑談は、材料が無くても答えてよいが、
+#   出典の無い一般的な答えである事を記録に残す。
+_FACTUAL_PATTERNS = (
+    r"高さ|標高|全長|長さ|幅|深さ|重さ|面積|体積|距離|速さ|温度|人口|値段|価格|料金|年代|世紀",
+    r"いくつ|何人|何個|何枚|何本|何匹|何歳|何年|何月|何日|何時|何分|何秒|何メートル|何キロ|何センチ|何ミリ|何グラム|何円|何度|何％|何パーセント|何回|何番|何位",
+    r"誰|どこ|いつ|どの国|何という|名前は|首都|作者|作曲者|発明|発見者|設立|創立|生まれ|亡くな",
+)
+
+
+def looks_factual(question):
+    """数値・日付・固有名詞などの事実を問う質問かどうか（守りの線引き）。"""
+    q = question or ""
+    return any(re.search(p, q) for p in _FACTUAL_PATTERNS)
+
+
+_PRIVATE_FACT_RE = re.compile(
+    r"(私|うち|僕|俺)の(飼い|ペット|猫|犬|家族|母|父|兄|弟|姉|妹|子供|家|"
+    r"住所|電話|車|体重|身長)")
+
+
+def is_private_fact(question):
+    """本人・家庭だけの事実（飼い猫の体重など）を問う質問かどうか。
+
+    公開の材料（百科事典・教科書）では原理的に答えられないため、
+    一般論の記事が引けても材料として扱わないための線引き。
+    """
+    return bool(_PRIVATE_FACT_RE.search(question or ""))
+
+
+_NUM_RE = re.compile(r"[0-9０-９]+(?:[.,][0-9０-９]+)?")
+_ZEN_NUM = str.maketrans("０１２３４５６７８９．，", "0123456789.,")
+
+
+def extract_numbers(text):
+    """文面から数値を取り出し、float の集合で返す（桁区切り・全角を正す）。"""
+    out = set()
+    for m in _NUM_RE.finditer(text or ""):
+        s = m.group(0).translate(_ZEN_NUM).replace(",", "")
+        try:
+            out.add(float(s))
+        except ValueError:
+            pass
+    return out
+
+
+def _num_grounded(n, pool):
+    for m in pool:
+        if n == m:
+            return True
+        # 材料の小数（例 3775.56）を四捨五入した整数で答えるのは許す
+        if m != int(m) and round(m) == n:
+            return True
+        if n != int(n) and round(n) == m:
+            return True
+    return False
+
+
+def ungrounded_numbers(answer, material_text, question=""):
+    """答えに含まれ、材料にも質問にも無い数値を挙げる（数値照合）。
+
+    照合は数字の一致と四捨五入までで、漢数字（例：三千）や単位換算
+    （メートル⇔キロメートル）は対象外（限界として記録に残す）。
+    """
+    pool = extract_numbers(material_text) | extract_numbers(question)
+    return sorted(a for a in extract_numbers(answer)
+                  if not _num_grounded(a, pool))
+
+
+# ---------------------------------------------------------------------------
+# 守り（第5版で追加）：内容照合と、段の内部名の除去
+# ---------------------------------------------------------------------------
+_CONTENT_TOKEN_RE = re.compile(r"[一-龯ァ-ヶーA-Za-z]{2,}")
+
+
+def content_tokens(text):
+    """文面から内容語（漢字・カタカナ・英字の2文字以上の連なり）を取る。
+
+    助詞などの文法の語は含めないため、「です／ます」の一致では
+    重なりにならない。数値は数値照合の側で扱うので、ここでは扱わない。
+    """
+    return set(_CONTENT_TOKEN_RE.findall(text or ""))
+
+
+def material_overlap(answer, material_text):
+    """答えの内容語のうち、材料と重なる物の数を返す（内容照合）。
+
+    材料があるのに、答えの内容語が材料と1つも重ならない時は、
+    材料に基づいて答えたとは言えない（的外れな生成の疑い）。
+    言い換えの幅を考え、判定は「重なりゼロ」の時だけに使う。
+    """
+    at = content_tokens(answer)
+    if not at:
+        return 0
+    return len(at & content_tokens(material_text))
+
+
+_STAGE_LABELS = ("五蘊", "蔵", "三諦", "点検", "清浄", "根本")
+_STAGE_LEAK_RES = (
+    # 行頭の【五蘊】／［蔵の段］のような見出し
+    re.compile(r"(?m)^[ \t]*(?:【|［|\[)(?:" + "|".join(_STAGE_LABELS) +
+               r")(?:の段|の層)?(?:】|］|\])[ \t]*[:：]?[ \t]*"),
+    # 行頭の「五蘊：」「蔵の段：」のような見出し
+    re.compile(r"(?m)^[ \t]*(?:" + "|".join(_STAGE_LABELS) +
+               r")(?:の段|の層)[ \t]*[:：][ \t]*"),
+)
+
+
+def clean_stage_leaks(text):
+    """芯の結論に混ざる段の内部名の見出しを取り除く。
+
+    対象は行頭の見出し形だけ。本文の途中で思想の語として出る
+    五蘊・三諦などは、材料の内容であり得るため触らない。
+    戻り値は (整えた文, 取り除いた数)。
+    """
+    out = text or ""
+    removed = 0
+    for rx in _STAGE_LEAK_RES:
+        out, n = rx.subn("", out)
+        removed += n
+    return out.strip(), removed
 
 
 # ---------------------------------------------------------------------------
@@ -453,7 +697,7 @@ class AisAgent:
     """
 
     def __init__(self, core=None, fallback_engine=None, online_engine=None,
-                 capsule_search=None, textbook_search=None,
+                 capsule_search=None, textbook_search=None, points_search=None,
                  online=None, log_path=DEFAULT_LOG):
         if online is None:
             online = os.environ.get("AIS_AGENT_ONLINE") == "1"
@@ -463,6 +707,7 @@ class AisAgent:
         self.online_engine = online_engine      # 追加連装（既定連装）
         self._capsule_search = capsule_search
         self._textbook_search = textbook_search
+        self._points_search = points_search
         self.log_path = log_path
 
     # -- 部品の遅延組み立て ----------------------------------------------
@@ -488,18 +733,27 @@ class AisAgent:
             self._textbook_search = TextbookSearch()
         return self._textbook_search
 
+    def _points(self):
+        if self._points_search is None:
+            self._points_search = PointsSearch()
+        return self._points_search
+
     # -- 知識の引き --------------------------------------------------------
     def _lookup_knowledge(self, question):
         cap = self._capsule().search(question)
         if cap.get("status") == "found":
             return cap
+        pts = self._points().search(question)
+        if pts.get("status") == "found":
+            return pts
         tb = self._textbook().search(question)
         if tb.get("status") == "found":
             return tb
-        # どちらも引けなかった：切り分けはカプセル側の診断を主に残す
+        # どれも引けなかった：切り分けはカプセル側の診断を主に残す
         return {"status": "not_found", "kind": None,
                 "diagnosis": cap.get("diagnosis", ""),
                 "capsule_diagnosis": cap.get("diagnosis", ""),
+                "points_diagnosis": pts.get("diagnosis", ""),
                 "textbook_diagnosis": tb.get("diagnosis", "")}
 
     def _lookup_knowledge_online(self, question):
@@ -523,19 +777,37 @@ class AisAgent:
 
     # -- 本体 --------------------------------------------------------------
     def ask(self, question):
-        """質問を受け、引き→推論（芯）→点検→記録を通して答えを返す。"""
+        """質問を受け、引き→推論（芯）→点検（守り含む）→記録を通して答える。"""
         started = datetime.now(JST)
 
-        # 1. 知識の引き（オフライン：手元のカプセル→教科書群）
+        # 1. 知識の引き（オフライン：手元のカプセル→要点層→教科書群）
         knowledge = self._lookup_knowledge(question)
         mode = "offline"
+        factual = looks_factual(question)
+        attempts = []
 
-        # 2. 芯＝思考推論エンジンで考える
-        res = self.core.answer(question, knowledge)
+        # 守り：本人・家庭だけの事実は、公開の材料では答えられない。
+        # 一般論の記事が引けていても、材料として扱わない。
+        if factual and is_private_fact(question):
+            knowledge = {"status": "not_found", "kind": None,
+                         "diagnosis": "個人的な事実のため、手元の公開資料"
+                                      "では分かりません"}
+
+        # 守り：材料が引けていない事実の質問は、生成で埋めない。
+        # 追加連装が有効な時だけ、先に追加連装側の引きを試す。
+        if knowledge.get("status") != "found" and factual and self.online:
+            cap2 = self._lookup_knowledge_online(question)
+            if cap2.get("status") == "found":
+                knowledge = cap2
+
+        res = {"ok": False}
+        if knowledge.get("status") == "found" or not factual:
+            # 2. 芯＝思考推論エンジンで考える
+            res = self.core.answer(question, knowledge)
 
         # 3. 芯で完結しなければ、手元の小モデルの素の生成へ（オフライン内）
-        attempts = []
-        if not res.get("ok"):
+        if not res.get("ok") and (knowledge.get("status") == "found"
+                                  or not factual):
             attempts.append({"route": "reasoning-local", "status": "error",
                              "detail": res.get("error", "")[:200]})
             user = question
@@ -561,7 +833,10 @@ class AisAgent:
                                  "detail": res2.get("error", "")[:200]})
 
         # 4. 追加連装（有効な時だけ。オフラインで答えられなかった時の追加分）
-        if not res.get("ok") and self.online:
+        #    無料の大規模モデル（無料経路連装）も、材料の無い事実の質問には
+        #    使わない（出典を示せないため。守りの線引きは連装でも同じ）。
+        if not res.get("ok") and self.online and (
+                knowledge.get("status") == "found" or not factual):
             if knowledge.get("status") != "found":
                 cap2 = self._lookup_knowledge_online(question)
                 if cap2.get("status") == "found":
@@ -584,6 +859,56 @@ class AisAgent:
                        "model": res3.get("model"),
                        "reasoning": res.get("reasoning")}
 
+        # 強化（第5版）：生成が全て止まっても、材料が引けていれば、
+        # 失敗で終わらせず、材料その物を示す（出典は後段で添える）。
+        # 材料に基づいて答える流れを、最後まで材料側に寄せるための受け皿。
+        material_only = False
+        if not res.get("ok") and knowledge.get("status") == "found":
+            material_only = True
+            res = {"ok": True,
+                   "answer": ("引いた材料を、そのまま示します。\n\n"
+                              + knowledge.get("excerpt", "")),
+                   "route": "material-only",
+                   "provider_name": "（生成なし・材料提示）",
+                   "model": None,
+                   "reasoning": res.get("reasoning")}
+
+        # 守り：材料が無く事実を問われた時は、失敗ではなく「分からない」
+        # を答えとして返す（誤った答えを出すより、正直な側に寄せる）。
+        if not res.get("ok") and knowledge.get("status") != "found" and factual:
+            if self.online:
+                hint = ("追加連装（オンライン）でも、出典を示せる材料は"
+                        "引けませんでした。関連する本や資料が手元にあれば、"
+                        "それを材料にできます。")
+            else:
+                hint = ("回線のある場所では、追加連装（オンライン）で"
+                        "調べられる場合があります。関連する本や資料が"
+                        "手元にあれば、それを材料にできます。")
+            answer = (
+                "分かりません。手元の資料（世界カプセル・要点層・教科書群）"
+                "では、この質問に答える材料が引けませんでした。"
+                "材料の無い事実は、確かめずに答えない形にしています。"
+                + hint)
+            rec = {
+                "ts": started.isoformat(timespec="seconds"),
+                "agent": NAME, "version": VERSION, "lineage": LINEAGE,
+                "form": FORM, "mode": mode,
+                "question": question, "ok": True, "outcome": "unknown",
+                "route": "unknown", "provider_name": "（生成なし・守り）",
+                "model": None, "attempts": attempts,
+                "reasoning": res.get("reasoning"),
+                "knowledge": {"status": knowledge.get("status"),
+                              "kind": knowledge.get("kind"),
+                              "diagnosis": knowledge.get("diagnosis")},
+                "guard": {"factual": True, "grounded": False,
+                          "ungrounded_numbers": []},
+                "check": {"claims": 0, "with_source": 0,
+                          "missing_count": 0, "missing": []},
+                "answer": answer,
+            }
+            self._record(rec)
+            return rec
+
         if not res.get("ok"):
             rec = {
                 "ts": started.isoformat(timespec="seconds"),
@@ -601,11 +926,53 @@ class AisAgent:
 
         answer = res["answer"].strip()
 
+        # 強化（第5版）：芯の結論などに段の内部名の見出しが混ざって
+        # いたら、出る前に取り除く（本文中の思想の語には触らない）。
+        answer, leaks_removed = clean_stage_leaks(answer)
+
+        # 守り（数値照合＋内容照合）：材料がある時、答えの数値が材料で
+        # 確認できるかと、答えの内容が材料に基づいているかを照らす。
+        # 確認できない数値が混ざっていた時と、材料と内容が全く重ならない
+        # 時は、その答えは出さず、材料をそのまま示す形に替える。
+        outcome = "general"
+        grounded = False
+        ung = []
+        overlap = None
+        if knowledge.get("status") == "found":
+            material_text = "\n".join([
+                knowledge.get("title", ""), knowledge.get("excerpt", ""),
+                knowledge.get("citation", "")])
+            ung = ungrounded_numbers(answer, material_text, question)
+            overlap = material_overlap(answer, material_text)
+            if ung:
+                outcome = "unverified"
+                answer = (
+                    "引いた材料では、その答えの数値を確認できませんでした。"
+                    "確かめの取れていない数値は出しません。"
+                    "材料の内容を、そのまま示します。\n\n"
+                    + knowledge.get("excerpt", ""))
+            elif overlap == 0 and len(content_tokens(answer)) >= 4:
+                outcome = "unverified"
+                answer = (
+                    "引いた材料では、その答えの内容を確認できませんでした。"
+                    "材料に基づかない内容は出しません。"
+                    "材料の内容を、そのまま示します。\n\n"
+                    + knowledge.get("excerpt", ""))
+            else:
+                outcome = "answered"
+                grounded = True
+            if material_only:
+                outcome = "material_only"
+
         # 5. 出典を示せる所は示す（引きの引用を末尾に添える）
         citation = (knowledge.get("citation")
                     if knowledge.get("status") == "found" else None)
         if citation and citation not in answer:
             answer = answer + "\n\n" + citation
+        if outcome == "general":
+            # 材料に基づかない一般的な答えは、その旨を明示する
+            answer = (answer + "\n\n"
+                      "（この答えは、手元の資料に基づかない一般的な答えです）")
 
         # 6. 出す前に出典点検を通す
         check = shutten_mod.check(answer)
@@ -615,12 +982,16 @@ class AisAgent:
             "ts": started.isoformat(timespec="seconds"),
             "agent": NAME, "version": VERSION, "lineage": LINEAGE,
             "form": FORM, "mode": mode,
-            "question": question, "ok": True,
+            "question": question, "ok": True, "outcome": outcome,
             "route": res.get("route"),
             "provider_name": res.get("provider_name"),
             "model": res.get("model"),
             "attempts": attempts,
             "reasoning": res.get("reasoning"),
+            "guard": {"factual": factual, "grounded": grounded,
+                      "ungrounded_numbers": ung,
+                      "content_overlap": overlap,
+                      "stage_leaks_removed": leaks_removed},
             "knowledge": {
                 "status": knowledge.get("status"),
                 "kind": knowledge.get("kind"),
@@ -664,10 +1035,26 @@ def format_result(rec):
     lines.append(f"（形: {rec.get('form')}／{mode}）")
     kn = rec.get("knowledge", {})
     if kn.get("status") == "found":
-        src = "世界カプセル" if kn.get("kind") == "capsule" else "教科書群"
+        src = {"capsule": "世界カプセル", "points": "要点層",
+               "textbook": "教科書群"}.get(kn.get("kind"), "資料")
         lines.append(f"（知識の引き: {src}「{kn.get('title')}」を引きました）")
     else:
         lines.append(f"（知識の引き: 引けませんでした ― {kn.get('diagnosis', '')}）")
+    outcome = rec.get("outcome")
+    if outcome == "unknown":
+        lines.append("（守り: 材料の無い事実の質問のため「分からない」と答えました）")
+    elif outcome == "unverified":
+        ung = (rec.get("guard") or {}).get("ungrounded_numbers") or []
+        if ung:
+            lines.append(f"（守り・数値照合: 材料で確認できない数値{ung}があったため、"
+                         "生成の答えを出さず材料を示しました）")
+        else:
+            lines.append("（守り・内容照合: 答えの内容が材料と重ならなかったため、"
+                         "生成の答えを出さず材料を示しました）")
+    elif outcome == "material_only":
+        lines.append("（材料提示: 生成が止まったため、引いた材料をそのまま示しました）")
+    elif outcome == "general":
+        lines.append("（守り: 出典の無い一般的な答えです）")
     chk = rec.get("check", {})
     lines.append(
         f"（出典点検: 主張{chk.get('claims')}件／出典あり{chk.get('with_source')}件"
@@ -676,6 +1063,9 @@ def format_result(rec):
 
 
 __all__ = ["AisAgent", "ReasoningCore", "LocalCapsuleSearch",
-           "TextbookSearch", "EngineProvider", "build_reasoning_engine",
-           "heuristic_titles", "format_result",
+           "TextbookSearch", "PointsSearch", "EngineProvider",
+           "build_reasoning_engine", "heuristic_titles", "format_result",
+           "looks_factual", "is_private_fact", "extract_numbers",
+           "ungrounded_numbers", "content_tokens", "material_overlap",
+           "clean_stage_leaks",
            "NAME", "LINEAGE", "FORM", "VERSION"]
