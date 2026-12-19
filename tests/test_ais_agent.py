@@ -528,5 +528,58 @@ class TestKnowledgeSearch(unittest.TestCase):
         self.assertEqual(res2["status"], "not_found")
 
 
+class TestEngineKindV6(unittest.TestCase):
+    """改良第6版：追加連装の連装先の切り替え（仮想大規模モデル）。"""
+
+    def _agent(self, **kw):
+        kw.setdefault("log_path",
+                      os.path.join(tempfile.mkdtemp(), "h.jsonl"))
+        return AisAgent(core=ReasoningCore(engine=FakeReasonEngine()),
+                        fallback_engine=FakeChatEngine(), **kw)
+
+    def test_default_engine_is_vlm(self):
+        import ais_agent
+        if ais_agent.VirtualLargeEngine is None:
+            self.skipTest("仮想大規模モデルが読み込めない環境")
+        agent = self._agent()
+        self.assertEqual(agent.engine_kind, "vlm")
+        eng = agent._api_engine()
+        self.assertIsInstance(eng, ais_agent.VirtualLargeEngine)
+        # タイトル候補用は逐次方式のアダプタになる
+        title_eng = agent._api_title_engine()
+        self.assertIsInstance(title_eng, ais_agent.VirtualLargeEngine)
+        self.assertEqual(title_eng.mode, "sequential")
+        self.assertFalse(title_eng.vlm.field_routing)
+
+    def test_legacy_engine_kind(self):
+        from kuutaru_megacloud.conversation import ConversationEngine
+        agent = self._agent(engine_kind="legacy")
+        self.assertIsInstance(agent._api_engine(), ConversationEngine)
+        self.assertIsInstance(agent._api_title_engine(),
+                              ConversationEngine)
+
+    def test_injected_online_engine_wins(self):
+        fake = FakeChatEngine()
+        agent = self._agent(online_engine=fake, online=True)
+        self.assertIs(agent._api_engine(), fake)
+        self.assertIs(agent._api_title_engine(), fake)
+
+    def test_env_switch(self):
+        import ais_agent
+        old = os.environ.get("AIS_AGENT_ENGINE")
+        try:
+            os.environ["AIS_AGENT_ENGINE"] = "legacy"
+            self.assertEqual(ais_agent.default_engine_kind(), "legacy")
+            os.environ["AIS_AGENT_ENGINE"] = "vlm"
+            self.assertEqual(ais_agent.default_engine_kind(), "vlm")
+            os.environ["AIS_AGENT_ENGINE"] = "不明な値"
+            self.assertEqual(ais_agent.default_engine_kind(), "vlm")
+        finally:
+            if old is None:
+                os.environ.pop("AIS_AGENT_ENGINE", None)
+            else:
+                os.environ["AIS_AGENT_ENGINE"] = old
+
+
 if __name__ == "__main__":
     unittest.main()

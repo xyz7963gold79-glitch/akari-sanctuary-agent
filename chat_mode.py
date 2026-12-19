@@ -1,6 +1,25 @@
 # -*- coding: utf-8 -*-
 """
-あかりの会話モード（日常会話エンジン）― v0.1.0
+あかりの会話モード（日常会話エンジン）― v0.2.0
+
+v0.2.0 の変更点（2026-12-19、代表の決定「仮想大規模モデルを
+連装の標準の入口に置き換える」による）:
+  - 会話の連装先を、仮想大規模モデル（極大メガクラウド
+    ソフトウェアエンジン多連装型 v0.2.0、分野毎振り分け付き）
+    経由に切り替えた。アダプタ（VirtualLargeEngine）が従来の
+    会話エンジンと同じ受け口で包むため、呼び出し側の作りは
+    変えていない。会話の分野では逐次方式（最初の成功を使う）
+    になるため、雑談の振る舞いは従来とほぼ同じ。
+  - 切り替え前の方式へ戻せる：環境変数 AKARI_CHAT_ENGINE=legacy
+    で従来の ConversationEngine に戻る。仮想大規模モデルが
+    読み込めない時も自動で従来方式に落ちる。
+  - 注意：事実を問う発話は、分野振り分けで「事実の質問」に
+    分かれ、出典優先の統合を通る。経路の答えが食い違う時や、
+    材料の無い個人的な事は、統合が「分からない」に倒す。
+    会話モードではそれを失敗表示にせず、正直な「分からない」を
+    通常の返事として返す形にした（say の変換処理）。従来は
+    最初の経路の答えがそのまま返っていた点は、振る舞いの
+    変化として記録する。
 
 代表の指示（2026-12-18）「コトモ程度のものは出来ますか？」→
 「お願いします」による。目標の程度は、AI会話アプリ「コトモ」
@@ -8,9 +27,12 @@
 目標にしない（代表にも、その線引きは伝えてある）。
 
 形（既存部品の組み合わせ。新規開発は、この薄い層だけ）:
-  - 会話の実体：会話ソフトウェアと同じ ConversationEngine
-    （クウタル・メガクラウドの無料経路連装：
-    Gemini→Groq→OpenRouter→Cloudflare→手元の小モデル）。
+  - 会話の実体：仮想大規模モデル（極大メガクラウド多連装型。
+    v0.2.0〜標準の入口）。その内側の経路は、クウタル・
+    メガクラウドの無料経路連装（Gemini→Groq→OpenRouter→
+    Cloudflare→手元の小モデル）と出典引き経路。
+    AKARI_CHAT_ENGINE=legacy では従来どおり、その無料経路連装
+    （ConversationEngine）を直接使う。
   - 人格：あかり（サンクチュアリAIエージェント）の人格のまま、
     日常会話向けの口調にする。本体（ais_agent.py）の質問応答
     （引き→推論→点検）とは分け、こちらは友人としての雑談が役目。
@@ -57,7 +79,15 @@ sys.path.insert(0, os.path.join(WS, "conversation-software"))
 
 from kuutaru_megacloud.conversation import ConversationEngine  # noqa: E402
 
-CHAT_VERSION = "0.1.0"
+# 仮想大規模モデル（極大メガクラウド多連装型）。読み込めない環境では
+# 従来の ConversationEngine に落ちる（切り替えの安全弁）。
+sys.path.insert(0, os.path.join(WS, "megacloud-virtual-large"))
+try:
+    from virtual_large.engine_adapter import VirtualLargeEngine  # noqa: E402
+except Exception:  # noqa: BLE001
+    VirtualLargeEngine = None
+
+CHAT_VERSION = "0.2.0"
 DATA_DIR = os.path.join(HERE, "data")
 MEMORY_PATH = os.path.join(DATA_DIR, "chat_memory.json")
 HISTORY_PATH = os.path.join(DATA_DIR, "chat_history.jsonl")
@@ -174,18 +204,34 @@ def memory_block(mem):
 # ---------------------------------------------------------------------------
 # 会話モード本体
 # ---------------------------------------------------------------------------
-class AkariChat:
-    """あかりの日常会話。ConversationEngine の薄い包み。
+def default_chat_engine_kind():
+    """会話の連装先の切り替え。既定は "vlm"（仮想大規模モデル）。
 
-    offline: True の時は手元の小モデルだけの連装にする。
+    環境変数 AKARI_CHAT_ENGINE=legacy で切り替え前の方式
+    （ConversationEngine）に戻せる。
+    """
+    k = os.environ.get("AKARI_CHAT_ENGINE", "vlm").strip().lower()
+    return k if k in ("vlm", "legacy") else "vlm"
+
+
+class AkariChat:
+    """あかりの日常会話。連装エンジンの薄い包み。
+
+    既定の連装先は仮想大規模モデル（v0.2.0〜）。engine_kind="legacy"
+    または環境変数 AKARI_CHAT_ENGINE=legacy で従来の
+    ConversationEngine に戻せる。
+    offline: True の時は手元の経路だけの連装にする。
     engine: テスト用の差し替え口（chat(messages) を持つ物）。
     """
 
-    def __init__(self, offline=False, engine=None,
+    def __init__(self, offline=False, engine=None, engine_kind=None,
                  memory_path=MEMORY_PATH, history_path=HISTORY_PATH):
         self.offline = offline
+        self.engine_kind = engine_kind or default_chat_engine_kind()
         if engine is not None:
             self.engine = engine
+        elif self.engine_kind == "vlm" and VirtualLargeEngine is not None:
+            self.engine = VirtualLargeEngine(offline=offline)
         elif offline:
             self.engine = ConversationEngine(routes=["local"])
         else:
@@ -222,6 +268,21 @@ class AkariChat:
         messages += self.turns[-MAX_TURNS_KEPT * 2:]
         messages.append({"role": "user", "content": text})
         res = self.engine.chat(messages)
+        # 仮想大規模モデルの統合が「分からない」に倒した時（経路は
+        # 答えているが、出典が無く確かめられない等）は、会話では
+        # 失敗表示にせず、正直な「分からない」を通常の返事として
+        # 返す（v0.2.0）。経路その物が全て止まった時は、従来どおり
+        # 失敗として扱う。
+        vlm = res.get("vlm") if isinstance(res, dict) else None
+        if (not res.get("ok") and vlm
+                and vlm.get("display_answer")
+                and any(c.get("status") == "ok"
+                        for c in vlm.get("candidates", []))):
+            res = dict(res)
+            res["ok"] = True
+            res["answer"] = "ごめんなさい、それは分かりません。"
+            res["route"] = vlm.get("chosen_route") or "vlm-unknown"
+            res["unknown_via_vlm"] = True
         if res.get("ok"):
             self.turns.append({"role": "user", "content": text})
             self.turns.append({"role": "assistant",

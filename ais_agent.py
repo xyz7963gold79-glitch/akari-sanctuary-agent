@@ -1,7 +1,26 @@
 # -*- coding: utf-8 -*-
 """
-あかり（サンクチュアリAIエージェント）― 改良版（改良第5版）
+あかり（サンクチュアリAIエージェント）― 改良版（改良第6版）
   旧称「AISエージェント（試作）」から改名（2026-12-18、軍師が命名）。
+  改良第6版の変更点（2026-12-19、代表の決定「仮想大規模モデルを
+  連装の標準の入口に置き換える」による）:
+  1. オンライン追加連装の連装先を、仮想大規模モデル（極大
+     メガクラウドソフトウェアエンジン多連装型 v0.2.0、分野毎
+     振り分け付き）経由に切り替えた。アダプタ
+     （virtual_large.engine_adapter.VirtualLargeEngine）が
+     ConversationEngine と同じ受け口で包むため、守り（数値照合・
+     内容照合・「分からない」の扱い）と出典点検の流れは従来
+     どおりに働く。カプセル引きのタイトル候補生成だけは、従来
+     どおり「最初の成功を使う」形が要るため、逐次方式の
+     アダプタを別に使う。
+  2. 切り替え前の方式へ戻せる：環境変数 AIS_AGENT_ENGINE=legacy
+     で、従来の ConversationEngine（無料経路連装）に即座に戻る。
+     仮想大規模モデルの読み込みに失敗した時も、自動で従来方式に
+     落ちる。
+  対象外（従来どおり）：オフライン基盤の芯（思考推論エンジン）と、
+  手元の小モデルの素の生成・タイトル候補生成（_local_engine）は
+  変えていない。手元経路は出典引きと守りの土台であり、仮想
+  大規模モデルの local-grounded 経路と二重になるためである。
   改良第5版の変更点（2026-12-19、代表の指示による対策の実施）:
   1. 出典引きの強化：材料がある時は、数値照合に加えて「内容照合」
      （答えの内容語が材料と重なるか）も点検し、材料と全く重ならない
@@ -76,8 +95,11 @@
      オフラインのまま動く。
 
 オンライン追加連装（付け外し出来る追加分。土台にはしない）:
-  - 各社の無料API経路（ConversationEngine の既定連装）と AIS API の
-    カプセル引きは、「回線がある所での追加の連装」として分けた。
+  - 各社の無料API経路と AIS API のカプセル引きは、「回線がある
+    所での追加の連装」として分けた。連装の入口は、改良第6版から
+    仮想大規模モデル（極大メガクラウド多連装型）を標準とし、
+    AIS_AGENT_ENGINE=legacy で従来の ConversationEngine
+    （無料経路連装）に戻せる。
   - 既定では無効。AIS_AGENT_ONLINE=1、または AisAgent(online=True)
     で有効にすると、オフライン基盤で答えられなかった時だけ使う。
   - 無料枠・各社の利用条件の話は、この追加連装を使う場合にだけ
@@ -130,9 +152,9 @@ JST = timezone(timedelta(hours=9))
 
 NAME = "あかり（サンクチュアリAIエージェント）"
 LINEAGE = ("サンクチュアリAIエージェント改良版"
-           "（本家 shared_llm v0.2.0 の実働側の改良・改良第5版）")
+           "（本家 shared_llm v0.2.0 の実働側の改良・改良第6版）")
 FORM = "AIエンジン多連装型（芯＝思考推論エンジン多連装型）"
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 
 DEFAULT_LOG = os.path.join(HERE, "data", "history.jsonl")
 
@@ -140,6 +162,25 @@ DEFAULT_LOG = os.path.join(HERE, "data", "history.jsonl")
 sys.path.insert(0, os.path.join(WS, "kuutaru-megacloud"))
 from kuutaru_megacloud.conversation import ConversationEngine  # noqa: E402
 from kuutaru_megacloud import VirtualCpu  # noqa: E402
+
+# 仮想大規模モデル（極大メガクラウド多連装型）。読み込めない環境では
+# 従来の ConversationEngine に落ちる（切り替えの安全弁）。
+sys.path.insert(0, os.path.join(WS, "megacloud-virtual-large"))
+try:
+    from virtual_large.engine_adapter import VirtualLargeEngine  # noqa: E402
+except Exception:  # noqa: BLE001
+    VirtualLargeEngine = None
+
+
+def default_engine_kind():
+    """追加連装の連装先の切り替え（改良第6版）。
+
+    既定は "vlm"（仮想大規模モデル経由）。環境変数
+    AIS_AGENT_ENGINE=legacy で切り替え前の方式
+    （ConversationEngine の無料経路連装）に戻せる。
+    """
+    k = os.environ.get("AIS_AGENT_ENGINE", "vlm").strip().lower()
+    return k if k in ("vlm", "legacy") else "vlm"
 
 _CAPSULE_API_PATH = os.path.join(
     WS, "your_files", "ソフトウェアパソコン軽い版-2026-12-17",
@@ -698,10 +739,16 @@ class AisAgent:
 
     def __init__(self, core=None, fallback_engine=None, online_engine=None,
                  capsule_search=None, textbook_search=None, points_search=None,
-                 online=None, log_path=DEFAULT_LOG):
+                 online=None, log_path=DEFAULT_LOG, engine_kind=None):
         if online is None:
             online = os.environ.get("AIS_AGENT_ONLINE") == "1"
         self.online = online
+        # 連装先の切り替え（改良第6版）: "vlm"（既定）／"legacy"
+        self.engine_kind = engine_kind or default_engine_kind()
+        self._title_engine = None
+        # online_engine が外から渡された時は、その指定を最優先する
+        # （テストの差し替えや、呼び出し側の明示指定を壊さないため）
+        self._online_engine_injected = online_engine is not None
         self.core = core or ReasoningCore()
         self.fallback_engine = fallback_engine  # ConversationEngine(routes=["local"])
         self.online_engine = online_engine      # 追加連装（既定連装）
@@ -717,9 +764,42 @@ class AisAgent:
         return self.fallback_engine
 
     def _api_engine(self):
+        """オンライン追加連装の本体（改良第6版で仮想大規模モデルへ）。
+
+        既定は仮想大規模モデル経由（分野毎の振り分け＋出典優先の
+        統合）。engine_kind="legacy" の時と、仮想大規模モデルが
+        読み込めない時は、従来の ConversationEngine を使う。
+        """
         if self.online_engine is None:
-            self.online_engine = ConversationEngine()
+            if self.engine_kind == "vlm" and VirtualLargeEngine is not None:
+                self.online_engine = VirtualLargeEngine()
+            else:
+                self.online_engine = ConversationEngine()
         return self.online_engine
+
+    def _api_title_engine(self):
+        """追加連装側のカプセル引きで、タイトル候補を出すための受け口。
+
+        タイトル候補の生成は「最初の成功を使う」従来の形が要る
+        （並列＋統合では、経路ごとの候補の違いが「食い違い」に
+        なって候補が定まらないため）。また分野毎の振り分けを
+        効かせると、候補生成の指示文その物が分野判定に掛かり、
+        経路が質問へ直接答えて候補にならない事が実走で分かった。
+        そのため仮想大規模モデル経由の時は、逐次方式＋分野
+        振り分けなしのアダプタを使い、従来方式の時は
+        _api_engine と同じ物を使う。online_engine が外から
+        渡されている時は、そのエンジンをそのまま使う（従来の
+        振る舞いの維持と、テストの差し替えを壊さないため）。
+        """
+        if self._title_engine is None:
+            if self._online_engine_injected:
+                self._title_engine = self.online_engine
+            elif self.engine_kind == "vlm" and VirtualLargeEngine is not None:
+                self._title_engine = VirtualLargeEngine(
+                    mode="sequential", field_routing=False)
+            else:
+                self._title_engine = self._api_engine()
+        return self._title_engine
 
     def _capsule(self):
         if self._capsule_search is None:
@@ -758,7 +838,7 @@ class AisAgent:
 
     def _lookup_knowledge_online(self, question):
         """追加連装：AIS API のカプセル引き（回線がある所だけ）。"""
-        provider = EngineProvider(self._api_engine())
+        provider = EngineProvider(self._api_title_engine())
         try:
             cap = capsule_api_mod.search_capsule(question, provider)
         except Exception as e:

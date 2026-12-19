@@ -89,6 +89,65 @@ def main():
             lines = f.read().strip().split("\n")
         ok(len(lines) == 4, "記録が往復分残る")
 
+    # VLM の統合が「分からない」に倒した時は、会話では通常の返事になる
+    class FakeVlmUnknown:
+        def chat(self, messages):
+            return {"ok": False, "error": "材料が引けなかったため分からない",
+                    "provider_name": "仮想大規模モデル", "model": "vlm-0",
+                    "attempts": [{"route": "local-grounded",
+                                  "status": "ok", "detail": ""}],
+                    "vlm": {"answer": None, "display_answer": "分からない",
+                            "chosen_route": None,
+                            "candidates": [{"route": "local-grounded",
+                                            "status": "ok"}]}}
+
+        def route_info(self):
+            return []
+
+    class FakeVlmAllFail:
+        def chat(self, messages):
+            return {"ok": False, "error": "全滅",
+                    "provider_name": "仮想大規模モデル", "model": "vlm-0",
+                    "attempts": [{"route": "gemini", "status": "error",
+                                  "detail": ""}],
+                    "vlm": {"answer": None, "display_answer": "分からない",
+                            "chosen_route": None,
+                            "candidates": [{"route": "gemini",
+                                            "status": "error"}]}}
+
+        def route_info(self):
+            return []
+
+    with tempfile.TemporaryDirectory() as d:
+        chat = AkariChat(engine=FakeVlmUnknown(),
+                         memory_path=os.path.join(d, "mem.json"),
+                         history_path=os.path.join(d, "hist.jsonl"))
+        res = chat.say("私の飼い猫の体重は何キロですか？")
+        ok(res["ok"] and "分かりません" in res["answer"],
+           "VLMの「分からない」は会話では通常の返事になる")
+        ok(res.get("unknown_via_vlm"), "変換の印が残る")
+        chat2 = AkariChat(engine=FakeVlmAllFail(),
+                          memory_path=os.path.join(d, "mem.json"),
+                          history_path=os.path.join(d, "hist.jsonl"))
+        res2 = chat2.say("こんにちは")
+        ok(not res2["ok"], "経路の全滅は従来どおり失敗のまま")
+
+    # 連装先の切り替え（v0.2.0〜：既定は仮想大規模モデル）
+    import chat_mode as cm
+    if cm.VirtualLargeEngine is not None:
+        with tempfile.TemporaryDirectory() as d:
+            chat = AkariChat(memory_path=os.path.join(d, "mem.json"),
+                             history_path=os.path.join(d, "hist.jsonl"))
+            ok(isinstance(chat.engine, cm.VirtualLargeEngine),
+               "既定の連装先は仮想大規模モデル")
+            ok(chat.engine_kind == "vlm", "engine_kind の既定は vlm")
+    with tempfile.TemporaryDirectory() as d:
+        chat = AkariChat(engine_kind="legacy",
+                         memory_path=os.path.join(d, "mem.json"),
+                         history_path=os.path.join(d, "hist.jsonl"))
+        ok(type(chat.engine).__name__ == "ConversationEngine",
+           "legacy 指定で従来の会話エンジンに戻る")
+
     print(f"\n{n}件合格")
     return 0
 
