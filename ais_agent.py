@@ -1,7 +1,46 @@
 # -*- coding: utf-8 -*-
 """
-あかり（サンクチュアリAIエージェント）― 改良版（改良第6版）
+あかり（サンクチュアリAIエージェント）― 改良版（改良第9版）
   旧称「AISエージェント（試作）」から改名（2026-12-18、軍師が命名）。
+  改良第9版の変更点（2026-12-19、代表の指示「Qwen他もクウタル
+  Pythonコードに再解釈して下さい」による）:
+  1. 経路の再解釈：Qwen以外の他の経路（無料API経路＝Gemini／
+     Groq／OpenRouter／Cloudflare、手元の出典引き＝Zカプセル
+     引き・要点層・教科書群）の呼び出しと受け渡しを、クウタル
+     Pythonライブラリ（kuutaru 0.4.0）の経路カプセル（要求・
+     材料・応答）として扱う形に再解釈した。設計は kuutaru-python
+     の docs/経路の再解釈.md。
+  2. 本体側の接続：置き場（capsule_dir／環境変数
+     AIS_AGENT_CAPSULE_DIR）が決まっている時だけ、1回の受け渡し
+     を経路カプセルとして記録し、記録（rec）に参照を残す。追加
+     連装（仮想大規模モデル）へも同じ置き場を渡す。置き場が
+     無ければ従来どおり（既定の動きは変えない）。カプセル化の
+     失敗で本体は止めない。
+  3. 線引き：再解釈は呼び出し方の統一であり、各経路の先の
+     モデルの中身を作り替える事ではない。
+  改良第8版の変更点（2026-12-19、代表の指示「あかりには、配布品を、
+  勧めて下さい。強制はしません。成立点認証システムを勧めて下さい」
+  による）:
+  1. 「勧める」働きを入れた。部品は recommend.py。勧める対象は
+     配布品（世界カプセル＝ウィキペディア全世界版の配布品）と
+     成立点認証システムの2つ。会話や質問の流れで関係がある時に
+     だけ、提案として一度だけ、目印つきで答えに添える。関係の
+     ない場面では出さず、断られたら繰り返さない（強制はしない）。
+  2. ネットワークの助け合いの答えに勧めが混ざる場合も、同じ
+     目印つきの形でのみ混ざる（本文に溶かさない）。
+  改良第7版の変更点（2026-12-19、代表の指示「彼らをネットワーク
+  化して下さい」「組み込んで下さい」による）:
+  1. 配布したあかり達のネットワーク化を本体へ組み込んだ。部品は
+     akari_net.py（プロトコル）と net_client.py（本体側の窓口）。
+     軍師側の受け口（ハブ）を中心に、回線がある時だけ同期する。
+     手元で答えられなかった質問（守りの unknown）は、利用者が
+     設定で有効にしている時だけ助け合いに回り、送り物に溜める
+     （外へ出るのは同期の時だけ）。仲間の質問へは本体の ask で
+     答える。働きの記録の要約は回数だけ。危険な個体は失効できる
+     （同期だけが止まり、家庭内の働きは止まらない）。
+  2. 対象の条件（代表の決め）：参加と支えの対象は、あかりを
+     採用した場合のみ。採用の確認は接続登録をもって行う。
+     既定は全て無効で、外へ送る内容は利用者が決める形。
   改良第6版の変更点（2026-12-19、代表の決定「仮想大規模モデルを
   連装の標準の入口に置き換える」による）:
   1. オンライン追加連装の連装先を、仮想大規模モデル（極大
@@ -152,9 +191,9 @@ JST = timezone(timedelta(hours=9))
 
 NAME = "あかり（サンクチュアリAIエージェント）"
 LINEAGE = ("サンクチュアリAIエージェント改良版"
-           "（本家 shared_llm v0.2.0 の実働側の改良・改良第6版）")
+           "（本家 shared_llm v0.2.0 の実働側の改良・改良第9版）")
 FORM = "AIエンジン多連装型（芯＝思考推論エンジン多連装型）"
-VERSION = "0.6.0"
+VERSION = "0.9.0"
 
 DEFAULT_LOG = os.path.join(HERE, "data", "history.jsonl")
 
@@ -739,7 +778,8 @@ class AisAgent:
 
     def __init__(self, core=None, fallback_engine=None, online_engine=None,
                  capsule_search=None, textbook_search=None, points_search=None,
-                 online=None, log_path=DEFAULT_LOG, engine_kind=None):
+                 online=None, log_path=DEFAULT_LOG, engine_kind=None,
+                 net_client=None, recommender=None, capsule_dir=None):
         if online is None:
             online = os.environ.get("AIS_AGENT_ONLINE") == "1"
         self.online = online
@@ -756,6 +796,29 @@ class AisAgent:
         self._textbook_search = textbook_search
         self._points_search = points_search
         self.log_path = log_path
+        # ネットワーク窓口（改良第7版）。None は未注入で、使う時に
+        # 既定の置き場（data/net）から組み立てる。False で恒常無効。
+        # 注入された時も、仲間の質問への答え方として本体の ask を結ぶ。
+        self._net_client = net_client
+        if net_client is not None and net_client is not False:
+            bind = getattr(net_client, "bind_agent", None)
+            if bind is not None:
+                bind(self.ask)
+        # 勧める働き（改良第8版）。recommender は注入された部品
+        # （False で恒常無効）。未注入の時は、使う時に既定の置き場
+        # （data/recommend_state.json）から組み立てる。
+        self._recommender_injected = recommender
+        self._recommender_cache = None
+        # 経路の再解釈（2026-12-19、代表の指示）：経路カプセルの
+        # 置き場。None の時は環境変数 AIS_AGENT_CAPSULE_DIR を見る。
+        # どちらも無ければカプセル化はしない（従来どおりの動き）。
+        # 置き場が決まっている時は、知識の引き（材料）と答えの
+        # 受け渡しを、クウタルの経路カプセルとして記録し、追加
+        # 連装（仮想大規模モデル）側にも同じ置き場を渡す。
+        if capsule_dir is None:
+            capsule_dir = os.environ.get("AIS_AGENT_CAPSULE_DIR") or None
+        self.capsule_dir = capsule_dir
+        self._capsule_store_cache = None
 
     # -- 部品の遅延組み立て ----------------------------------------------
     def _local_engine(self):
@@ -772,7 +835,14 @@ class AisAgent:
         """
         if self.online_engine is None:
             if self.engine_kind == "vlm" and VirtualLargeEngine is not None:
-                self.online_engine = VirtualLargeEngine()
+                # 経路の再解釈：置き場が決まっている時は、追加連装
+                # 側の経路の受け渡しも同じ置き場の経路カプセルで
+                # 包む（包まない時は従来どおり）。
+                if self.capsule_dir:
+                    self.online_engine = VirtualLargeEngine(
+                        capsule_dir=self.capsule_dir)
+                else:
+                    self.online_engine = VirtualLargeEngine()
             else:
                 self.online_engine = ConversationEngine()
         return self.online_engine
@@ -796,7 +866,8 @@ class AisAgent:
                 self._title_engine = self.online_engine
             elif self.engine_kind == "vlm" and VirtualLargeEngine is not None:
                 self._title_engine = VirtualLargeEngine(
-                    mode="sequential", field_routing=False)
+                    mode="sequential", field_routing=False,
+                    capsule_dir=self.capsule_dir)
             else:
                 self._title_engine = self._api_engine()
         return self._title_engine
@@ -849,6 +920,153 @@ class AisAgent:
         cap["window"] = "api"
         return cap
 
+    # -- ネットワーク（改良第7版） -----------------------------------------
+    def _net(self):
+        """ネットワーク窓口。組み立てに失敗したら None（本体は止めない）。
+
+        既定は全て無効で、利用者が data/net/net_config.json で有効に
+        した種類だけが動く。外へ送る内容は利用者が決める形。
+        """
+        if self._net_client is None:
+            try:
+                from net_client import NetClient
+                self._net_client = NetClient(log_path=self.log_path)
+                self._net_client.bind_agent(self.ask)
+            except Exception:  # noqa: BLE001
+                self._net_client = False
+        return self._net_client or None
+
+    def net_status(self):
+        net = self._net()
+        if net is None:
+            return {"enabled": False, "available": False}
+        st = net.status()
+        st["available"] = True
+        return st
+
+    def net_sync(self, hub=None):
+        """回線がある時に、溜めた物を送り、更新・質問・答えを受ける。"""
+        net = self._net()
+        if net is None:
+            raise RuntimeError("ネットワーク窓口が使えません")
+        return net.sync(hub)
+
+    def net_answer_pending(self):
+        """同期で引き受けた仲間の質問に答えて、送り物に溜める。"""
+        net = self._net()
+        if net is None:
+            raise RuntimeError("ネットワーク窓口が使えません")
+        return net.answer_pending()
+
+    def net_answers(self):
+        """仲間から届いた答え（自分の質問と組）の一覧。"""
+        net = self._net()
+        return net.answers() if net is not None else []
+
+    def net_queue_work_summary(self, period=None):
+        """働きの記録の要約（回数だけ）を送り物に溜める。"""
+        net = self._net()
+        return net.queue_work_summary(period) if net is not None else None
+
+    # -- 勧める働き（改良第8版） -------------------------------------------
+    def _recommender(self):
+        """勧めの部品。組み立てに失敗したら None（本体は止めない）。"""
+        if self._recommender_injected is not None:
+            return self._recommender_injected or None
+        if self._recommender_cache is None:
+            try:
+                from recommend import Recommender
+                self._recommender_cache = Recommender()
+            except Exception:  # noqa: BLE001
+                self._recommender_cache = False
+        return self._recommender_cache or None
+
+    def _note_user_message(self, text):
+        """直前の勧めへの反応（断り等）を、勧めの部品へ記録する。"""
+        rec = self._recommender()
+        if rec is not None:
+            try:
+                rec.note_user_message(text)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _suggest(self, question):
+        """質問に関係する勧めがあれば、その塊を返す（無ければ None）。
+
+        勧めは強制しない：関係がある時に一度だけ、目印つきで
+        添えるだけ。部品側の都合で本体は止めない。
+        """
+        rec = self._recommender()
+        if rec is None:
+            return None
+        try:
+            return rec.suggest(question)
+        except Exception:  # noqa: BLE001
+            return None
+
+    def recommend_status(self):
+        rec = self._recommender()
+        if rec is None:
+            return {"available": False, "items": {}, "pending": None}
+        st = rec.status()
+        st["available"] = True
+        return st
+
+    # -- 経路カプセル（経路の再解釈、2026-12-19） -------------------------
+    def _capsule_store(self):
+        """経路カプセルの置き場。使わない設定なら None。
+
+        置き場（capsule_dir／環境変数 AIS_AGENT_CAPSULE_DIR）が
+        決まっている時だけ組み立てる。組み立てに失敗しても本体は
+        止めない（ネットワーク窓口・勧めの部品と同じ扱い）。
+        """
+        if not self.capsule_dir:
+            return None
+        if self._capsule_store_cache is None:
+            try:
+                sys.path.insert(
+                    0, os.path.join(WS, "kuutaru-python", "src"))
+                from kuutaru import RouteCapsuleStore
+                self._capsule_store_cache = RouteCapsuleStore(
+                    self.capsule_dir)
+            except Exception:  # noqa: BLE001
+                self._capsule_store_cache = False
+        return self._capsule_store_cache or None
+
+    def _store_exchange_capsules(self, question, knowledge, answer,
+                                 route, model=None):
+        """1回の受け渡しを経路カプセルとして記録し、参照を返す。
+
+        要求（質問）・材料（引けた時だけ）・応答（答え）を、
+        クウタルの経路カプセルとして格納する。記録の都合で本体は
+        止めない。戻り値は記録（rec）へ添える参照の辞書で、
+        使わない設定・失敗の時は None。
+        """
+        store = self._capsule_store()
+        if store is None:
+            return None
+        try:
+            refs = {"request": store.put_request(
+                route or "akari",
+                [{"role": "user", "content": question}],
+                source="あかり（ais-agent）")}
+            if knowledge and knowledge.get("status") == "found":
+                refs["material"] = store.put_material(
+                    knowledge.get("kind") or "local",
+                    {"title": knowledge.get("title", ""),
+                     "citation": knowledge.get("citation", ""),
+                     "text": knowledge.get("excerpt", "")})
+            refs["response"] = store.put_response(
+                route or "akari",
+                {"text": answer or "", "model": model, "status": "ok"},
+                source="あかり（ais-agent）／%s" % (route or ""),
+                material_names=([refs["material"]]
+                                if refs.get("material") else []),
+                request_name=refs["request"])
+            return refs
+        except Exception:  # noqa: BLE001
+            return None
+
     # -- 記録 --------------------------------------------------------------
     def _record(self, rec):
         os.makedirs(os.path.dirname(self.log_path), exist_ok=True)
@@ -859,6 +1077,10 @@ class AisAgent:
     def ask(self, question):
         """質問を受け、引き→推論（芯）→点検（守り含む）→記録を通して答える。"""
         started = datetime.now(JST)
+
+        # 改良第8版：直前に勧めを出していたら、この発話はその反応
+        # として記録する（断られたら、その対象は二度と出さない）。
+        self._note_user_message(question)
 
         # 1. 知識の引き（オフライン：手元のカプセル→要点層→教科書群）
         knowledge = self._lookup_knowledge(question)
@@ -969,6 +1191,10 @@ class AisAgent:
                 "では、この質問に答える材料が引けませんでした。"
                 "材料の無い事実は、確かめずに答えない形にしています。"
                 + hint)
+            # 改良第8版：関係がある時だけ、勧めを一度だけ添える
+            sug_u = self._suggest(question)
+            if sug_u:
+                answer = answer + sug_u["text"]
             rec = {
                 "ts": started.isoformat(timespec="seconds"),
                 "agent": NAME, "version": VERSION, "lineage": LINEAGE,
@@ -986,6 +1212,28 @@ class AisAgent:
                           "missing_count": 0, "missing": []},
                 "answer": answer,
             }
+            if sug_u:
+                rec["recommend"] = {"item": sug_u["item"],
+                                     "name": sug_u["name"]}
+            # 経路の再解釈（2026-12-19）：受け渡しを経路カプセル
+            # としても記録する（置き場が決まっている時だけ）。
+            caps_u = self._store_exchange_capsules(
+                question, knowledge, answer, "unknown")
+            if caps_u:
+                rec["capsules"] = caps_u
+            # 改良第7版：手元で答えられなかった質問は、利用者が
+            # 有効にしている時だけ、仲間への助け合いに回す。
+            # ここでは送り物に溜めるだけで、外へは出ない（実際に
+            # 出るのは同期の時）。網の都合で本体は止めない。
+            try:
+                net = self._net()
+                if net is not None:
+                    rid = net.queue_help(question)
+                    if rid:
+                        rec["net"] = {"queued_help": True,
+                                      "request_id": rid}
+            except Exception:  # noqa: BLE001
+                pass
             self._record(rec)
             return rec
 
@@ -1054,6 +1302,12 @@ class AisAgent:
             answer = (answer + "\n\n"
                       "（この答えは、手元の資料に基づかない一般的な答えです）")
 
+        # 改良第8版：質問の流れで関係がある時だけ、勧めを提案として
+        # 一度だけ添える（目印つき。関係のない場面では出ない）。
+        sug = self._suggest(question)
+        if sug:
+            answer = answer + sug["text"]
+
         # 6. 出す前に出典点検を通す
         check = shutten_mod.check(answer)
 
@@ -1098,6 +1352,15 @@ class AisAgent:
             },
             "answer": answer,
         }
+        if sug:
+            rec["recommend"] = {"item": sug["item"], "name": sug["name"]}
+        # 経路の再解釈（2026-12-19）：受け渡しを経路カプセルとして
+        # も記録する（置き場が決まっている時だけ）。
+        caps = self._store_exchange_capsules(
+            question, knowledge, answer, res.get("route"),
+            model=res.get("model"))
+        if caps:
+            rec["capsules"] = caps
         self._record(rec)
         return rec
 
