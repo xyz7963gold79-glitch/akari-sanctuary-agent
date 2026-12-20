@@ -206,7 +206,7 @@ NAME = "あかり（サンクチュアリAIエージェント）"
 LINEAGE = ("サンクチュアリAIエージェント改良版"
            "（本家 shared_llm v0.2.0 の実働側の改良・改良第11版）")
 FORM = "AIエンジン多連装型（芯＝思考推論エンジン多連装型）"
-VERSION = "0.11.0"
+VERSION = "0.12.0"
 
 # 共通の骨格（2026-12-20、代表の補足）：改造の形は
 # 「思考推論エンジン多連装モジュール型」。材料引き・生成・点検の
@@ -248,6 +248,13 @@ try:
 except Exception:  # noqa: BLE001
     _vlm_on_topic = None
 
+# 主題の語（言い換え吸収つき）。芯の材料への厳しい確認用。
+try:
+    from virtual_large.topic_expand import (  # noqa: E402
+        focus_terms_wide as _vlm_focus_wide)
+except Exception:  # noqa: BLE001
+    _vlm_focus_wide = None
+
 
 def _knowledge_on_topic(question, knowledge, opinion=False):
     """引けた材料が質問の主題に合っているか（言い換え吸収つき）。
@@ -281,6 +288,36 @@ def _knowledge_on_topic(question, knowledge, opinion=False):
         return False
     words = [w for w in list(segs) + list(terms) if len(w) >= 2]
     return any(w in hay for w in words)
+
+
+def _knowledge_on_topic_strict(question, knowledge):
+    """芯（思考推論エンジン）が前提に使う材料への、一段厳しい
+    主題の確認（2026-12-21、仮想大規模モデル v0.9.3 と同時）。
+
+    通常の歯止め（_knowledge_on_topic）は抜粋の冒頭800字を
+    見るため、汎用記事の本文のどこかに主題の語が偶然ある
+    だけでも通してしまう事がある。芯が前提として使う材料には、
+    題名か抜粋の冒頭（400字）に、主題の語（言い換え吸収つき）
+    がある事を求める。改良第11版の点検で残った改善点
+    （「日本で一番大きい湖」で、芯が主題違いの記事「日本」を
+    材料に誤答した件）への対策で、判定は芯の内部
+    （ReasoningCore.answer）でも掛ける。
+
+    主題が定まらない質問と、判定の部品が読み込めない環境では
+    True（従来どおり、厳しい確認は掛けない）。数値の守りには
+    触れない。
+    """
+    if _vlm_focus_wide is None:
+        return True
+    try:
+        terms = _vlm_focus_wide(question)
+    except Exception:  # noqa: BLE001
+        return True
+    if not terms:
+        return True
+    title = knowledge.get("title", "") or ""
+    excerpt = (knowledge.get("excerpt", "") or "")[:400]
+    return any(t in title or t in excerpt for t in terms)
 
 
 def default_engine_kind():
@@ -391,10 +428,18 @@ _MEASURE_SEG_RE = re.compile(
 # 分類名の言い換え（候補生成の補助）。カプセルの記事名では、
 # 質問に出る分類名と別の表記が正題になる事がある（湖→湖沼）。
 # 答えを導く物ではなく、引く先の候補を増やすだけの対応表。
+# v0.9.3（仮想大規模モデル v0.9.3 と同時）で、仮想大規模モデル側の
+# topic_expand の分類名の組に合わせて拡充した。
 _CATEGORY_SYNONYMS = {
     "湖": ("湖沼",),
     "沼": ("湖沼",),
     "池": ("湖沼",),
+    "川": ("河川",),
+    "島": ("島嶼",),
+    "海": ("海洋",),
+    "砂漠": ("沙漠",),
+    "橋": ("橋梁",),
+    "山": ("山岳",),
 }
 
 
@@ -531,6 +576,36 @@ class LocalCapsuleSearch:
         if head in excerpt:
             return 3
         return 4
+
+    @staticmethod
+    def _strength_found(question, hit):
+        """主題への合致の強さ（大きいほど強い、v0.9.3）。
+
+        当初は _rank_found の段の中の細かい順位づけに使う案
+        だったが、物差し（ともしび bench_v080）で、順位の
+        入れ替わりが汎用記事（「首都」）を主体の記事
+        （「フランス」）より先に返す方向に働き、誤った答えの
+        採用が増えたため、並び替えには使っていない。
+        強さの算出自体は切り分けの材料として残す。
+        """
+        segs, head, terms = _question_terms(question)
+        title = hit.get("title", "") or ""
+        excerpt = hit.get("excerpt", "") or ""
+        score = 0
+        if head:
+            if head in title:
+                score += 4
+            if head in excerpt[:200]:
+                score += 2
+        for t in terms:
+            if t and t != head and t in title:
+                score += 2
+            if t and t in excerpt:
+                score += 1
+        for s in segs:
+            if len(s) >= 2 and s != head and s in title:
+                score += 1
+        return score
 
     def search(self, question):
         win = self.window
@@ -1021,12 +1096,22 @@ class ReasoningCore:
         eng = self.engine
         premises, citation = [], None
         if knowledge and knowledge.get("status") == "found":
-            material = (
-                f"{knowledge.get('title', '')}の材料:\n"
-                f"{knowledge.get('excerpt', '')}\n"
-                f"{knowledge.get('citation', '')}")
-            premises = [material]
-            citation = knowledge.get("citation")
+            # 芯の内部の材料への主題の確認（v0.9.3）: 呼び出し側の
+            # 歯止めをすり抜けた材料でも、芯が前提として使う前に
+            # 一段厳しい確認（題名か抜粋の冒頭に主題の語）を
+            # 掛ける。合わなければ、材料なし（エンジン自身の
+            # 蔵で回し、引けなければ「分からない」）として扱う。
+            if not _knowledge_on_topic_strict(question, knowledge):
+                knowledge = {"status": "not_found",
+                             "diagnosis": "芯の主題の確認で、材料と"
+                                          "して扱いませんでした"}
+            else:
+                material = (
+                    f"{knowledge.get('title', '')}の材料:\n"
+                    f"{knowledge.get('excerpt', '')}\n"
+                    f"{knowledge.get('citation', '')}")
+                premises = [material]
+                citation = knowledge.get("citation")
         try:
             result = eng.reason(question, premises=premises,
                                 citation=citation,
@@ -1186,21 +1271,39 @@ class AisAgent:
 
     # -- 知識の引き --------------------------------------------------------
     def _lookup_knowledge(self, question):
-        cap = self._capsule().search(question)
-        if cap.get("status") == "found":
-            return cap
-        pts = self._points().search(question)
-        if pts.get("status") == "found":
-            return pts
-        tb = self._textbook().search(question)
-        if tb.get("status") == "found":
-            return tb
+        # v0.9.3: 事実の質問では、最初に引けた材料が主題違いなら
+        # それで打ち切らず、次の検索器も試す（主題違いの汎用記事が
+        # 先に当たると、主題に合う要点層・教科書群の材料に届かない
+        # ため）。事実以外の質問では従来どおり最初の引けた物を使う
+        # （ask 側の歯止めと芯の厳しい確認が後段で守る）。
+        factual_q = looks_factual(question) \
+            or numeric_reason(question) is not None
+        skipped = []
+        results = {}
+        for name, searcher in (("capsule", self._capsule),
+                               ("points", self._points),
+                               ("textbook", self._textbook)):
+            hit = searcher().search(question)
+            results[name] = hit
+            if hit.get("status") != "found":
+                continue
+            if factual_q and not _knowledge_on_topic(question, hit):
+                skipped.append({"title": hit.get("title"),
+                                "kind": hit.get("kind")})
+                continue
+            if skipped:
+                hit = dict(hit)
+                hit["skipped_off_topic"] = skipped
+            return hit
+        cap, pts, tb = (results["capsule"], results["points"],
+                        results["textbook"])
         # どれも引けなかった：切り分けはカプセル側の診断を主に残す
         return {"status": "not_found", "kind": None,
                 "diagnosis": cap.get("diagnosis", ""),
                 "capsule_diagnosis": cap.get("diagnosis", ""),
                 "points_diagnosis": pts.get("diagnosis", ""),
-                "textbook_diagnosis": tb.get("diagnosis", "")}
+                "textbook_diagnosis": tb.get("diagnosis", ""),
+                "skipped_off_topic": skipped}
 
     def _lookup_knowledge_basedb(self, question):
         """基盤DB（basedb）経由の引き（改良第11版）。
@@ -1407,6 +1510,10 @@ class AisAgent:
 
         # 1. 知識の引き（オフライン：手元のカプセル→要点層→教科書群）
         knowledge = self._lookup_knowledge(question)
+        # v0.9.3: 引きの段階で主題違いとして見送った材料は、
+        # 記録の off_topic に引き継ぐ（ask 側の歯止めで弾いた
+        # 場合と同じ形で、記録から理由が追えるように）。
+        lookup_skipped = knowledge.get("skipped_off_topic") or []
         mode = "offline"
         factual = looks_factual(question)
         # 数値の守り（第10版）：数値を求める型の質問も、事実の質問と
@@ -1433,9 +1540,15 @@ class AisAgent:
         # 材料が質問の主題と合っていなければ、材料として扱わない
         # （関係の薄い記事が、答えの根拠や材料提示に化ける事故の
         # 対策。2026-12-20 の意見の質問での実測を受けた物）。
-        off_topic = None
+        # v0.9.3: 対象を「その他（other）」にも広げた。種類判定が
+        # 事実に当たらない聞き方（例：「日本で一番大きい湖は
+        # 何ですか？」は other になる）では歯止め自体が掛からず、
+        # 主題違いの材料が芯へ渡る隙間があったため。other では
+        # 材料が無くても生成は続く（「分からない」には倒さない）
+        # ため、歯止めを広げても答え方の線は変わらない。
+        off_topic = lookup_skipped[0] if lookup_skipped else None
         if knowledge.get("status") == "found" \
-                and qtype in ("fact", "opinion"):
+                and qtype in ("fact", "opinion", "other"):
             if not _knowledge_on_topic(question, knowledge,
                                        opinion=(qtype == "opinion")):
                 off_topic = {"title": knowledge.get("title"),
@@ -1448,18 +1561,31 @@ class AisAgent:
         # 改良第11版：基盤DB経由の引き（材料標準化の集約先）。
         # 手元の引きで引けなかった時に、基盤DBからも引く
         # （主題の歯止め・層の順は基盤DB側に揃える）。
+        # v0.9.3: 基盤DB側の歯止め（言い換え吸収・800字）を通った
+        # 材料でも、事実・その他の質問では芯の厳しい確認
+        # （題名か冒頭400字）を通らなければ採用しない。
         if knowledge.get("status") != "found" \
                 and (needs_material or qtype == "opinion"):
             kb = self._lookup_knowledge_basedb(question)
             if kb is not None:
-                knowledge = kb
+                if qtype in ("fact", "other") \
+                        and not _knowledge_on_topic_strict(question, kb):
+                    kb = None
+                else:
+                    knowledge = kb
 
         # 守り：材料が引けていない事実の質問は、生成で埋めない。
         # 追加連装が有効な時だけ、先に追加連装側の引きを試す。
+        # v0.9.3: 追加連装側の材料にも主題の歯止めを掛ける
+        # （従来は無条件に採用しており、芯へ渡る材料の確認に
+        # 隙間があった）。
         if knowledge.get("status") != "found" and needs_material \
                 and self.online:
             cap2 = self._lookup_knowledge_online(question)
-            if cap2.get("status") == "found":
+            if cap2.get("status") == "found" \
+                    and _knowledge_on_topic(
+                        question, cap2,
+                        opinion=(qtype == "opinion")):
                 knowledge = cap2
 
         res = {"ok": False}
@@ -1506,7 +1632,10 @@ class AisAgent:
                 knowledge.get("status") == "found" or not needs_material):
             if knowledge.get("status") != "found":
                 cap2 = self._lookup_knowledge_online(question)
-                if cap2.get("status") == "found":
+                if cap2.get("status") == "found" \
+                        and _knowledge_on_topic(
+                            question, cap2,
+                            opinion=(qtype == "opinion")):
                     knowledge = cap2
             user = question
             if knowledge.get("status") == "found":
@@ -1673,7 +1802,8 @@ class AisAgent:
                 "attempts": attempts,
                 "reasoning": res.get("reasoning"),
                 "knowledge": {"status": knowledge.get("status"),
-                              "kind": knowledge.get("kind")},
+                              "kind": knowledge.get("kind"),
+                              "off_topic": off_topic},
             }
             self._record(rec)
             return rec
