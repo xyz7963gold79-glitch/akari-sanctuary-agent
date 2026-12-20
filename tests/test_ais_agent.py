@@ -14,7 +14,8 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from ais_agent import (AisAgent, ReasoningCore, LocalCapsuleSearch,
                        TextbookSearch, PointsSearch, heuristic_titles,
-                       looks_factual, ungrounded_numbers,
+                       looks_factual, looks_numeric, numeric_reason,
+                       ungrounded_numbers,
                        material_overlap, clean_stage_leaks)  # noqa: E402
 
 
@@ -333,6 +334,125 @@ class TestGuard(unittest.TestCase):
         ung2 = ungrounded_numbers(
             "標高は3,776メートルです", "標高は3775.56メートルである。")
         self.assertEqual(ung2, [])
+
+
+class TestNumericGuardV10(unittest.TestCase):
+    """数値の守り（第10版）：数値を求める型は、材料が無ければ生成前に止める。
+
+    融合実験の記録で確定した失敗（資料が無いのに生没年などの数字を
+    作って答えた）への、プログラム側の対策。学習だけに賭けない
+    二重の守りの、こちら側。
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_looks_numeric_detection(self):
+        # 事実判定をすり抜けていた聞き方を拾う
+        self.assertFalse(looks_factual("日蓮の生没年を教えてください"))
+        self.assertTrue(looks_numeric("日蓮の生没年を教えてください"))
+        self.assertIn("生没年", numeric_reason("日蓮の生没年を教えてください"))
+        self.assertFalse(looks_factual("その本は何ページありますか"))
+        self.assertTrue(looks_numeric("その本は何ページありますか"))
+        # 従来から拾えていた型も、理由つきで拾う
+        self.assertTrue(looks_numeric("富士山の高さは？"))
+        self.assertTrue(looks_numeric("東京の人口は何人ですか"))
+        self.assertTrue(looks_numeric("日蓮が生まれたのは西暦何年ですか"))
+        # 数値を求めない質問は拾わない
+        self.assertFalse(looks_numeric("作文の書き方を教えてください"))
+        self.assertIsNone(numeric_reason("作文の書き方を教えてください"))
+        self.assertFalse(looks_numeric("空が青く見える理由を説明してください"))
+
+    def test_numeric_no_material_blocked_before_generation(self):
+        core_engine = FakeReasonEngine(
+            conclusion="日蓮は1222年に生まれ、1282年に亡くなりました。")
+        fallback = FakeChatEngine(
+            answer="日蓮は1222年に生まれ、1282年に亡くなりました。")
+        agent = make_agent(
+            self.tmp.name,
+            core=ReasoningCore(engine=core_engine),
+            capsule_search=FakeSearch(CAP_NOT_FOUND),
+            textbook_search=FakeSearch(TB_NOT_FOUND),
+            fallback_engine=fallback)
+        rec = agent.ask("日蓮の生没年を教えてください")
+        self.assertTrue(rec["ok"])
+        self.assertEqual(rec["outcome"], "unknown")
+        self.assertIn("分かりません", rec["answer"])
+        self.assertNotIn("1222", rec["answer"])
+        # 生成その物が呼ばれていない（生成の前で止めている）
+        self.assertEqual(core_engine.calls, [])
+        self.assertEqual(fallback.calls, [])
+        # 止めた理由が記録に残る
+        self.assertTrue(rec["guard"]["numeric"])
+        self.assertIn("生没年", rec["guard"]["numeric_reason"])
+
+    def test_numeric_online_no_material_still_unknown(self):
+        online_engine = FakeChatEngine(
+            answer="日蓮は1222年に生まれ、1282年に亡くなりました。")
+        agent = make_agent(
+            self.tmp.name,
+            core=ReasoningCore(engine=FakeReasonEngine(unknown=True)),
+            capsule_search=FakeSearch(CAP_NOT_FOUND),
+            textbook_search=FakeSearch(TB_NOT_FOUND),
+            fallback_engine=FakeChatEngine(ok=False),
+            online_engine=online_engine, online=True)
+        rec = agent.ask("日蓮の生没年を教えてください")
+        self.assertTrue(rec["ok"])
+        self.assertEqual(rec["outcome"], "unknown")
+        self.assertNotIn("1222", rec["answer"])
+        # 追加連装の「答えの生成」は呼ばれていない。呼ばれるのは
+        # 材料引きのためのタイトル候補生成だけ（材料を探す動きは
+        # 守りの内側で、答えを作る動きとは別）。
+        for call in online_engine.calls:
+            self.assertIn("記事タイトルの候補", call[-1]["content"])
+
+    def test_numeric_with_material_answers_normally(self):
+        core_engine = FakeReasonEngine(
+            conclusion="富士山の高さは3,776メートルです。")
+        agent = make_agent(
+            self.tmp.name,
+            core=ReasoningCore(engine=core_engine),
+            capsule_search=FakeSearch(CAP_FOUND),
+            textbook_search=FakeSearch(TB_NOT_FOUND),
+            fallback_engine=FakeChatEngine())
+        rec = agent.ask("富士山の高さは何メートルですか")
+        self.assertTrue(rec["ok"])
+        self.assertEqual(rec["outcome"], "answered")
+        self.assertTrue(rec["guard"]["grounded"])
+        self.assertTrue(rec["guard"]["numeric"])
+        self.assertIn("3,776", rec["answer"])
+
+    def test_numeric_with_material_ungrounded_still_replaced(self):
+        core_engine = FakeReasonEngine(
+            conclusion="富士山の高さは約3,000メートルです。")
+        agent = make_agent(
+            self.tmp.name,
+            core=ReasoningCore(engine=core_engine),
+            capsule_search=FakeSearch(CAP_FOUND),
+            textbook_search=FakeSearch(TB_NOT_FOUND),
+            fallback_engine=FakeChatEngine())
+        rec = agent.ask("富士山の高さは何メートルですか")
+        self.assertTrue(rec["ok"])
+        self.assertEqual(rec["outcome"], "unverified")
+        self.assertEqual(rec["guard"]["ungrounded_numbers"], [3000.0])
+        self.assertNotIn("3,000", rec["answer"])
+
+    def test_non_numeric_general_unaffected(self):
+        fallback = FakeChatEngine(answer="まず書き出しを考えます。")
+        agent = make_agent(
+            self.tmp.name,
+            core=ReasoningCore(engine=FakeReasonEngine(unknown=True)),
+            capsule_search=FakeSearch(CAP_NOT_FOUND),
+            textbook_search=FakeSearch(TB_NOT_FOUND),
+            fallback_engine=fallback)
+        rec = agent.ask("作文の書き方を教えてください")
+        self.assertTrue(rec["ok"])
+        self.assertEqual(rec["outcome"], "general")
+        self.assertFalse(rec["guard"]["numeric"])
+        self.assertIsNone(rec["guard"]["numeric_reason"])
 
 
 class TestGroundingV5(unittest.TestCase):

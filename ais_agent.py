@@ -1,7 +1,20 @@
 # -*- coding: utf-8 -*-
 """
-あかり（サンクチュアリAIエージェント）― 改良版（改良第9版）
+あかり（サンクチュアリAIエージェント）― 改良版（改良第10版）
   旧称「AISエージェント（試作）」から改名（2026-12-18、軍師が命名）。
+  改良第10版の変更点（2026-12-19、代表の承認による）:
+  1. 点検層に「数値の守り」を追加した。融合実験の記録で、土台
+     モデルも学習後のモデルも、資料が無いのに人物の生没年などの
+     数字を作って答えた事が確定したため、学習だけに賭けず、
+     プログラム側でも止める二重の守りにする物。
+  2. 仕組み：質問が数値・年月日・数量などを求める型
+     （looks_numeric／numeric_reason、規則ベースで根拠つき）で、
+     出典引きで材料が取れていない場合は、生成の前に止めて
+     「資料がないので分かりません」に倒す。従来の事実判定
+     （looks_factual）をすり抜ける聞き方（「生没年」「何ページ」
+     等）が対象。材料が取れている質問は従来どおり答え、答えの
+     数値は従来の数値照合で確かめる。止めた理由は記録
+     （guard.numeric_reason）に残る。
   改良第9版の変更点（2026-12-19、代表の指示「Qwen他もクウタル
   Pythonコードに再解釈して下さい」による）:
   1. 経路の再解釈：Qwen以外の他の経路（無料API経路＝Gemini／
@@ -191,9 +204,26 @@ JST = timezone(timedelta(hours=9))
 
 NAME = "あかり（サンクチュアリAIエージェント）"
 LINEAGE = ("サンクチュアリAIエージェント改良版"
-           "（本家 shared_llm v0.2.0 の実働側の改良・改良第9版）")
+           "（本家 shared_llm v0.2.0 の実働側の改良・改良第11版）")
 FORM = "AIエンジン多連装型（芯＝思考推論エンジン多連装型）"
-VERSION = "0.9.0"
+VERSION = "0.11.0"
+
+# 共通の骨格（2026-12-20、代表の補足）：改造の形は
+# 「思考推論エンジン多連装モジュール型」。材料引き・生成・点検の
+# 各段をモジュールとして連装し、中心核の思考推論エンジン
+# （十諦論エンジン）が統合と点検を担う。しおり（capsule-ai の
+# shiori_vlm 接続）と共通の骨格として、段の対応をここに明示する。
+PIPELINE = {
+    "skeleton": "思考推論エンジン多連装モジュール型",
+    "stages": [
+        "材料引きモジュール（手元のカプセル・要点層・教科書群／基盤DB）",
+        "生成モジュール（手元の小モデル／追加連装）",
+        "中心核（思考推論エンジン ReasoningCore：統合と点検）",
+        "点検モジュール（数値の守り・内容照合・出典点検）",
+        "記録",
+    ],
+    "core": "思考推論エンジン（十諦論エンジン）",
+}
 
 DEFAULT_LOG = os.path.join(HERE, "data", "history.jsonl")
 
@@ -209,6 +239,48 @@ try:
     from virtual_large.engine_adapter import VirtualLargeEngine  # noqa: E402
 except Exception:  # noqa: BLE001
     VirtualLargeEngine = None
+
+# 主題の歯止め（言い換え吸収つき）。仮想大規模モデル側の部品を
+# 共用する。読み込めない環境では歯止めを掛けない（従来どおり）。
+try:
+    from virtual_large.topic_expand import (  # noqa: E402
+        source_on_topic_wide as _vlm_on_topic)
+except Exception:  # noqa: BLE001
+    _vlm_on_topic = None
+
+
+def _knowledge_on_topic(question, knowledge, opinion=False):
+    """引けた材料が質問の主題に合っているか（言い換え吸収つき）。
+
+    材料の題名か抜粋の冒頭に、質問の主題の語（またはその言い換え）
+    が無ければ、主題を取り違えた材料として扱うための判定。
+    歯止めの部品が読み込めない環境では True（従来どおり）。
+
+    予備の判定（意見の質問の時だけ）：VLM 側の主題抽出は事実の
+    質問の形に寄せてあるため、意見の質問（「〜について、あなたの
+    意見を…」）では主題でない語（「あなた」「意見」等）を拾う
+    事がある。その場合は、あかり自身の語の取り出し
+    （_question_terms の断片）で、質問の断片のどれかが材料に
+    含まれているかでも確かめる。事実の質問では予備判定を使わない
+    （歯止めが緩んで、主題違いの材料を通す事故を防ぐため）。
+    """
+    src = {"title": knowledge.get("title", ""),
+           "text": knowledge.get("excerpt", "")}
+    if _vlm_on_topic is not None:
+        try:
+            if _vlm_on_topic(question, src):
+                return True
+        except Exception:  # noqa: BLE001
+            return True
+    if not opinion:
+        return _vlm_on_topic is None
+    hay = "%s\n%s" % (src["title"], src["text"][:800])
+    try:
+        segs, _, terms = _question_terms(question)
+    except Exception:  # noqa: BLE001
+        return False
+    words = [w for w in list(segs) + list(terms) if len(w) >= 2]
+    return any(w in hay for w in words)
 
 
 def default_engine_kind():
@@ -312,6 +384,73 @@ def heuristic_titles(question):
     return cands[:3]
 
 
+_MEASURE_SEG_RE = re.compile(
+    r"^何(キロ|メートル|センチ|ミリ|グラム|人|個|枚|本|匹|"
+    r"歳|年|月|日|時|分|秒|円|度|回|番|位|％|パーセント)")
+
+# 分類名の言い換え（候補生成の補助）。カプセルの記事名では、
+# 質問に出る分類名と別の表記が正題になる事がある（湖→湖沼）。
+# 答えを導く物ではなく、引く先の候補を増やすだけの対応表。
+_CATEGORY_SYNONYMS = {
+    "湖": ("湖沼",),
+    "沼": ("湖沼",),
+    "池": ("湖沼",),
+}
+
+
+def _question_terms(question):
+    """質問の断片と主題の名詞を取り出す。
+
+    戻り値: (断片の列, 主題の名詞, 言い換えを含む主題の語の列)。
+    主題の名詞は、量り言葉でない最後の断片の、末尾の漢字の
+    連なり（例: 「一番大きい湖」→「湖」、「首都」→「首都」）。
+    定まらなければ主題の名詞は空文字。
+    """
+    q = re.sub(r"[\s　？?！!。、]", "", question or "")
+    changed = True
+    while changed:
+        changed = False
+        for e in _ENDINGS:
+            if q.endswith(e) and len(q) > len(e):
+                q = q[: -len(e)]
+                changed = True
+    segs = [s for s in re.split(f"[{_PARTICLES}]", q) if len(s) >= 2]
+    head = ""
+    for s in reversed(segs):
+        if _MEASURE_SEG_RE.match(s):
+            continue
+        m = re.search(r"[一-龥]+$", s)
+        if m:
+            head = m.group(0)
+            break
+    terms = []
+    if head:
+        terms.append(head)
+        terms.extend(_CATEGORY_SYNONYMS.get(head, ()))
+    return segs, head, terms
+
+
+def derived_candidates(question):
+    """質問の構造から導く、追加のタイトル候補（v0.8.0）。
+
+    決め打ち候補（heuristic_titles）だけでは、主題の名詞その物
+    （「湖」「首都」）や分類の言い換え（湖沼）、「〜の一覧」の
+    形が候補に入らず、正しい記事に届かない事があった。ここで
+    足すのは、質問に出ている言葉から機械的に導ける形だけで、
+    答えの記事名を当てる物ではない。
+    """
+    _, head, terms = _question_terms(question)
+    out = []
+    for t in terms:
+        if t not in out:
+            out.append(t)
+    for t in terms:
+        lst = t + "の一覧"
+        if lst not in out:
+            out.append(lst)
+    return out
+
+
 class LocalCapsuleSearch:
     """手元の世界カプセル（jawiki.zdot）を、オフラインで引く。
 
@@ -319,6 +458,12 @@ class LocalCapsuleSearch:
     候補の出し方：手元の小モデルにタイトル候補だけを出させる方法と、
     決め打ちの候補生成（heuristic_titles）の併用。当たった記事は
     出典（記事名／データベース名／DOI）つきで返す。
+
+    v0.8.0（仮想大規模モデル側の版に合わせた呼び名）で、候補に
+    質問の構造から導く形（derived_candidates：主題の名詞・分類の
+    言い換え・「〜の一覧」）を足し、引けた記事は最初の一つで
+    打ち切らず、主題との関係で順位を付けて一番良い物を返す
+    形にした（_rank_found）。
     """
 
     def __init__(self, title_provider=None, window=None):
@@ -345,13 +490,57 @@ class LocalCapsuleSearch:
         for t in heuristic_titles(question):
             if t not in cands:
                 cands.append(t)
-        return cands[:5]
+        # 質問の構造から導く候補（主題の名詞・分類の言い換え・
+        # 「〜の一覧」）も足す（v0.8.0）。
+        for t in derived_candidates(question):
+            if t not in cands:
+                cands.append(t)
+        return cands[:9]
+
+    @staticmethod
+    def _rank_found(question, hit):
+        """引けた記事の優先順位（小さいほど優先、v0.8.0）。
+
+        従来は最初に当たった記事で打ち切っていたため、質問の
+        主体その物の汎用記事（「日本」「世界」）が先に当たると、
+        主題に合う記事が候補にあっても届かなかった。引けた記事
+        を全て集め、主題の名詞との関係で順位を付けてから1つ
+        返す。
+          0: 複合題（題名に主題の語と別の断片を含む。「日本の
+             首都」等。「〜の一覧」は除く）
+          1: 主体の記事で、抜粋に主題の語がある（「フランス」
+             の抜粋に「首都」等）
+          2: 題名に主題の語を含む（「首都」「湖」「湖沼の一覧」）
+          3: 抜粋に主題の語がある
+          4: その他（従来どおりの先着）
+        """
+        segs, head, _ = _question_terms(question)
+        title = hit.get("title", "") or ""
+        excerpt = hit.get("excerpt", "") or ""
+        if not head:
+            return 4
+        if head in title and title != head \
+                and not title.endswith("の一覧") \
+                and any(s in title for s in segs):
+            return 0
+        if head in excerpt and any(
+                s in title or title in s for s in segs):
+            return 1
+        if head in title:
+            return 2
+        if head in excerpt:
+            return 3
+        return 4
 
     def search(self, question):
         win = self.window
         candidates = self._candidates(question)
         tried = []
         harvest = []
+        # 引けた記事は打ち切らず全て集め、主題との関係で順位を
+        # 付けてから一番良い物を返す（v0.8.0）。
+        found = []
+        order = 0
         for t in candidates:
             try:
                 res = win.lookup(t)
@@ -362,14 +551,14 @@ class LocalCapsuleSearch:
             tried.append({"title": t, "status": res.get("status", "error")})
             if res.get("status") == "found":
                 source = res.get("source") or {}
-                return {
+                found.append((order, {
                     "status": "found", "kind": "capsule", "window": "local",
-                    "candidates": candidates, "tried": tried,
                     "title": source.get("article_title", t),
                     "excerpt": res.get("excerpt", ""),
                     "source": source,
                     "citation": capsule_api_mod.make_citation(source),
-                }
+                }))
+            order += 1
             for c in res.get("title_candidates") or []:
                 if c not in harvest and c not in candidates:
                     harvest.append(c)
@@ -392,15 +581,23 @@ class LocalCapsuleSearch:
                     tried.append({"title": t, "status": "skipped_irrelevant"})
                     continue
                 tried.append({"title": t, "status": "found"})
-                return {
+                found.append((order, {
                     "status": "found", "kind": "capsule", "window": "local",
-                    "candidates": candidates, "tried": tried,
                     "title": title,
                     "excerpt": res.get("excerpt", ""),
                     "source": source,
                     "citation": capsule_api_mod.make_citation(source),
-                }
+                }))
+                order += 1
+                continue
             tried.append({"title": t, "status": res.get("status", "error")})
+        if found:
+            found.sort(key=lambda p: (self._rank_found(question, p[1]),
+                                      p[0]))
+            best = found[0][1]
+            best["candidates"] = candidates
+            best["tried"] = tried
+            return best
         if tried and all(t["status"] in ("not_found", "skipped_irrelevant")
                          for t in tried):
             diagnosis = ("知識の不足（試した候補は全て、手元のカプセルに"
@@ -572,6 +769,98 @@ def is_private_fact(question):
     一般論の記事が引けても材料として扱わないための線引き。
     """
     return bool(_PRIVATE_FACT_RE.search(question or ""))
+
+
+# ---------------------------------------------------------------------------
+# 質問の種類の判定（改良第11版）：事実／意見／個人的な事で答え方を分ける
+# ---------------------------------------------------------------------------
+# 2026-12-20 の実測で、意見を聞かれた質問（基盤DBの設計への意見）
+# に対して、生成が止まった受け皿が関係の薄い記事の材料提示に
+# 倒れ、意見への答えになっていない事が確認された。質問の種類を
+# 先に判定し、意見の質問では「意見として答える／材料は考える
+# 材料として示す／材料が無ければ意見を述べない」を分ける。
+# 判定は規則ベースで、当たった型と理由を記録に残す（数値の守りと
+# 同じ考え方）。
+_OPINION_PATTERNS = (
+    (r"意見を(聞|教え|述べ|言っ|もら)", "意見を直接求める形"),
+    (r"あなたの(意見|考え)", "相手の意見・考えを求める形"),
+    (r"どう思(い|う|われ)", "どう思うかを求める形"),
+    (r"どう考え(ます|てい)", "どう考えるかを求める形"),
+    (r"考えを(聞|教え)", "考えを聞く形"),
+    (r"と思いますか", "〜と思いますか（意見を求める形）"),
+    (r"賛成ですか|反対ですか|賛成か反対", "賛否を求める形"),
+    (r"べきだと思|べきでしょ", "べき論を求める形"),
+    (r"(方|ほう)が(いい|良い)と思", "良し悪しを求める形"),
+    (r"感想を(聞|教え)", "感想を求める形"),
+)
+
+
+def classify_question_type(question):
+    """質問の種類（fact／opinion／personal／other）を判定する。
+
+    戻り値: {"type": 種類, "reasons": [当たった規則の説明]}
+    順序は personal → opinion → fact → other。意見の聞き方には
+    事実の語が混ざる事があるため、意見を事実より先に見る。
+    """
+    q = question or ""
+    if is_private_fact(q):
+        return {"type": "personal",
+                "reasons": ["personal: 本人・家庭だけの事実"]}
+    for pat, why in _OPINION_PATTERNS:
+        if re.search(pat, q):
+            return {"type": "opinion", "reasons": ["opinion: " + why]}
+    if looks_factual(q) or looks_numeric(q):
+        return {"type": "fact",
+                "reasons": ["fact: 事実・数値を問う形"]}
+    return {"type": "other",
+            "reasons": ["other: 事実・意見・個人的な事のどれにも"
+                        "当たらない"]}
+
+
+# ---------------------------------------------------------------------------
+# 数値の守り（第10版で追加）：数値を求める型の質問は、材料が無ければ止める
+# ---------------------------------------------------------------------------
+# 融合実験の記録（2026-12-19）で、土台モデルも学習後のモデルも、
+# 資料が無いのに人物の生没年などの数字を作って答えた事が確定した。
+# 学習（学習ペア第2版）だけに賭けず、プログラム側でも止める二重の
+# 守りにするための判定。規則ベースで、当たった型と理由を記録に残す。
+# 従来の事実判定（looks_factual）は「高さ・人口」のような語の有無で
+# 線を引くため、「生没年」「何ページ」のような聞き方をすり抜ける。
+# ここは「答えに数字が要るかどうか」で線を引き直す物。
+# 考え方は仮想大規模モデルの分野振り分け（fields.py）の規則＋根拠の
+# 形に倣う。
+_NUMERIC_PATTERNS = (
+    (r"生没年|生年|没年|享年", "人物の生没年など、年を数字で問う形"),
+    (r"何年|何月|何日|何時|何分|何秒|何年度", "年月日・時刻を数字で問う形"),
+    (r"何人|何名|何個|何枚|何本|何冊|何ページ|何話|何回|何軒|何社|"
+     r"何両|何階|何位|何番|何代", "数量を数字で問う形"),
+    (r"何歳|何メートル|何キロ|何センチ|何ミリ|何グラム|何トン|"
+     r"何円|何度|何％|何パーセント|何割|何倍", "数値・単位を問う形"),
+    (r"いくつ|いくら", "数量・金額を問う形"),
+    (r"高さ|標高|全長|長さ|幅|深さ|重さ|身長|体重|面積|体積|距離|"
+     r"速さ|温度|人口|値段|価格|料金|ページ数|字数",
+     "量・寸法を問う形（答えに数字が要る）"),
+    (r"年代|世紀", "年代を問う形（答えに数字が要る）"),
+    (r"いつ", "時期を問う形（答えに年月日が要る）"),
+)
+
+
+def numeric_reason(question):
+    """数値を求める型の質問なら、当たった型の理由を返す（無ければ None）。
+
+    判定は規則ベース。理由は記録（guard.numeric_reason）に残し、
+    なぜ止めたかを後から確かめられる形にする。
+    """
+    q = question or ""
+    for pat, why in _NUMERIC_PATTERNS:
+        if re.search(pat, q):
+            return why
+    return None
+
+
+def looks_numeric(question):
+    """答えに数値・年月日・数量が要る型の質問かどうか（数値の守り）。"""
+    return numeric_reason(question) is not None
 
 
 _NUM_RE = re.compile(r"[0-9０-９]+(?:[.,][0-9０-９]+)?")
@@ -795,6 +1084,12 @@ class AisAgent:
         self._capsule_search = capsule_search
         self._textbook_search = textbook_search
         self._points_search = points_search
+        # 検索器が外から差し替えられているか（テスト等）。差し替え
+        # られている時は、基盤DB経由の引き（実物の検索器を使う）
+        # は使わない（見本の振る舞いを壊さないため）。
+        self._searchers_injected = any(
+            x is not None for x in (capsule_search, textbook_search,
+                                   points_search))
         self.log_path = log_path
         # ネットワーク窓口（改良第7版）。None は未注入で、使う時に
         # 既定の置き場（data/net）から組み立てる。False で恒常無効。
@@ -906,6 +1201,34 @@ class AisAgent:
                 "capsule_diagnosis": cap.get("diagnosis", ""),
                 "points_diagnosis": pts.get("diagnosis", ""),
                 "textbook_diagnosis": tb.get("diagnosis", "")}
+
+    def _lookup_knowledge_basedb(self, question):
+        """基盤DB（basedb）経由の引き（改良第11版）。
+
+        材料標準化の集約先である基盤DB（世界カプセル→要点層→
+        教科書群。主題の歯止めは言い換え吸収つき）から引く。
+        検索器が差し替えられている時と、環境変数
+        AIS_AGENT_BASEDB=0 の時は使わない。引けなければ None。
+        """
+        if self._searchers_injected:
+            return None
+        if os.environ.get("AIS_AGENT_BASEDB", "1") == "0":
+            return None
+        try:
+            from virtual_large import basedb
+            res = basedb.search(question)
+        except Exception:  # noqa: BLE001
+            return None
+        if res.get("status") != "found" or not res.get("sources"):
+            return None
+        s = res["sources"][0]
+        kind = {"capsule": "capsule", "points": "points",
+                "textbook": "textbook"}.get(s.get("layer"), "capsule")
+        return {"status": "found", "kind": kind, "window": "basedb",
+                "title": s.get("title", ""), "excerpt": s.get("text", ""),
+                "citation": s.get("citation", ""),
+                "diagnosis": "基盤DB経由で引きました",
+                "basedb_tried": res.get("tried")}
 
     def _lookup_knowledge_online(self, question):
         """追加連装：AIS API のカプセル引き（回線がある所だけ）。"""
@@ -1086,7 +1409,18 @@ class AisAgent:
         knowledge = self._lookup_knowledge(question)
         mode = "offline"
         factual = looks_factual(question)
+        # 数値の守り（第10版）：数値を求める型の質問も、事実の質問と
+        # 同じく、材料が無ければ生成で埋めない。事実判定をすり抜ける
+        # 聞き方（生没年・何ページ等）を、ここで一緒に止める。
+        nreason = numeric_reason(question)
+        numeric = nreason is not None
+        needs_material = factual or numeric
         attempts = []
+
+        # 改良第11版：質問の種類（事実／意見／個人的な事）で
+        # 答え方を分けるための判定。当たった規則は記録に残す。
+        qtype_info = classify_question_type(question)
+        qtype = qtype_info["type"]
 
         # 守り：本人・家庭だけの事実は、公開の材料では答えられない。
         # 一般論の記事が引けていても、材料として扱わない。
@@ -1095,21 +1429,47 @@ class AisAgent:
                          "diagnosis": "個人的な事実のため、手元の公開資料"
                                       "では分かりません"}
 
+        # 改良第11版：主題の歯止め（言い換え吸収つき）。引けた
+        # 材料が質問の主題と合っていなければ、材料として扱わない
+        # （関係の薄い記事が、答えの根拠や材料提示に化ける事故の
+        # 対策。2026-12-20 の意見の質問での実測を受けた物）。
+        off_topic = None
+        if knowledge.get("status") == "found" \
+                and qtype in ("fact", "opinion"):
+            if not _knowledge_on_topic(question, knowledge,
+                                       opinion=(qtype == "opinion")):
+                off_topic = {"title": knowledge.get("title"),
+                             "kind": knowledge.get("kind")}
+                knowledge = {"status": "not_found", "kind": None,
+                             "diagnosis": "引けた材料が質問の主題と"
+                                          "合わなかったため、材料として"
+                                          "扱いませんでした"}
+
+        # 改良第11版：基盤DB経由の引き（材料標準化の集約先）。
+        # 手元の引きで引けなかった時に、基盤DBからも引く
+        # （主題の歯止め・層の順は基盤DB側に揃える）。
+        if knowledge.get("status") != "found" \
+                and (needs_material or qtype == "opinion"):
+            kb = self._lookup_knowledge_basedb(question)
+            if kb is not None:
+                knowledge = kb
+
         # 守り：材料が引けていない事実の質問は、生成で埋めない。
         # 追加連装が有効な時だけ、先に追加連装側の引きを試す。
-        if knowledge.get("status") != "found" and factual and self.online:
+        if knowledge.get("status") != "found" and needs_material \
+                and self.online:
             cap2 = self._lookup_knowledge_online(question)
             if cap2.get("status") == "found":
                 knowledge = cap2
 
         res = {"ok": False}
-        if knowledge.get("status") == "found" or not factual:
+        if knowledge.get("status") == "found" or not needs_material:
             # 2. 芯＝思考推論エンジンで考える
             res = self.core.answer(question, knowledge)
 
         # 3. 芯で完結しなければ、手元の小モデルの素の生成へ（オフライン内）
         if not res.get("ok") and (knowledge.get("status") == "found"
-                                  or not factual):
+                                  or not needs_material):
             attempts.append({"route": "reasoning-local", "status": "error",
                              "detail": res.get("error", "")[:200]})
             user = question
@@ -1120,6 +1480,11 @@ class AisAgent:
                     f"{knowledge.get('excerpt', '')}\n"
                     f"{knowledge.get('citation', '')}\n\n"
                     "上の参考資料に基づいて答えてください。")
+            if qtype == "opinion":
+                # 改良第11版：意見の質問は、意見として答える形に寄せる
+                user = ("意見を求められている質問です。事実の回答では"
+                        "なく、あなたの意見として、意見である事が"
+                        "分かる言い方で答えてください。\n\n" + user)
             res2 = self._local_engine().chat([
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": user}])
@@ -1138,7 +1503,7 @@ class AisAgent:
         #    無料の大規模モデル（無料経路連装）も、材料の無い事実の質問には
         #    使わない（出典を示せないため。守りの線引きは連装でも同じ）。
         if not res.get("ok") and self.online and (
-                knowledge.get("status") == "found" or not factual):
+                knowledge.get("status") == "found" or not needs_material):
             if knowledge.get("status") != "found":
                 cap2 = self._lookup_knowledge_online(question)
                 if cap2.get("status") == "found":
@@ -1149,6 +1514,10 @@ class AisAgent:
                     f"質問: {question}\n\n参考資料:\n"
                     f"{capsule_api_mod.format_hit(knowledge) if knowledge.get('window') == 'api' else knowledge.get('excerpt', '')}\n\n"
                     "上の参考資料に基づいて答えてください。")
+            if qtype == "opinion":
+                user = ("意見を求められている質問です。事実の回答では"
+                        "なく、あなたの意見として、意見である事が"
+                        "分かる言い方で答えてください。\n\n" + user)
             res3 = self._api_engine().chat([
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": user}])
@@ -1164,20 +1533,73 @@ class AisAgent:
         # 強化（第5版）：生成が全て止まっても、材料が引けていれば、
         # 失敗で終わらせず、材料その物を示す（出典は後段で添える）。
         # 材料に基づいて答える流れを、最後まで材料側に寄せるための受け皿。
+        # 改良第11版：意見の質問では、材料の丸出しを答えにしない。
+        # 「意見としてまとめられなかった」事を明示し、材料は
+        # 考える材料として示す形に分ける。
         material_only = False
+        opinion_material = False
         if not res.get("ok") and knowledge.get("status") == "found":
-            material_only = True
-            res = {"ok": True,
-                   "answer": ("引いた材料を、そのまま示します。\n\n"
-                              + knowledge.get("excerpt", "")),
-                   "route": "material-only",
-                   "provider_name": "（生成なし・材料提示）",
-                   "model": None,
-                   "reasoning": res.get("reasoning")}
+            if qtype == "opinion":
+                opinion_material = True
+                res = {"ok": True,
+                       "answer": ("意見としてまとめる事ができません"
+                                  "でした。考える材料として、引いた"
+                                  "資料を示します。\n\n"
+                                  + knowledge.get("excerpt", "")),
+                       "route": "opinion-material",
+                       "provider_name": "（生成なし・意見の材料提示）",
+                       "model": None,
+                       "reasoning": res.get("reasoning")}
+            else:
+                material_only = True
+                res = {"ok": True,
+                       "answer": ("引いた材料を、そのまま示します。\n\n"
+                                  + knowledge.get("excerpt", "")),
+                       "route": "material-only",
+                       "provider_name": "（生成なし・材料提示）",
+                       "model": None,
+                       "reasoning": res.get("reasoning")}
+
+        # 改良第11版：意見の質問で、生成も材料も無い時は、失敗では
+        # なく「意見を形にする材料が無い」事を、正直な答えとして
+        # 返す（材料の無い事に意見は述べない）。
+        if not res.get("ok") and qtype == "opinion" \
+                and knowledge.get("status") != "found":
+            answer = ("この件については、意見を形にするための材料が"
+                      "手元にありません。材料の無い事には、意見も"
+                      "述べない形にしています。関連する本や資料が"
+                      "手元にあれば、それを材料にできます。")
+            rec = {
+                "ts": started.isoformat(timespec="seconds"),
+                "agent": NAME, "version": VERSION, "lineage": LINEAGE,
+                "form": FORM, "mode": mode,
+                "question": question,
+                "question_type": qtype_info,
+                "ok": True, "outcome": "opinion_no_material",
+                "route": "opinion-guard",
+                "provider_name": "（生成なし・守り）",
+                "model": None, "attempts": attempts,
+                "reasoning": res.get("reasoning"),
+                "knowledge": {"status": knowledge.get("status"),
+                              "kind": knowledge.get("kind"),
+                              "diagnosis": knowledge.get("diagnosis"),
+                              "off_topic": off_topic},
+                "guard": {"factual": factual, "numeric": numeric,
+                          "numeric_reason": nreason,
+                          "grounded": False,
+                          "ungrounded_numbers": []},
+                "check": {"claims": 0, "with_source": 0,
+                          "missing_count": 0, "missing": []},
+                "answer": answer,
+            }
+            self._record(rec)
+            return rec
 
         # 守り：材料が無く事実を問われた時は、失敗ではなく「分からない」
         # を答えとして返す（誤った答えを出すより、正直な側に寄せる）。
-        if not res.get("ok") and knowledge.get("status") != "found" and factual:
+        # 数値の守り（第10版）：数値を求める型の質問も、同じくここへ倒す。
+        if not res.get("ok") and knowledge.get("status") != "found" \
+                and needs_material:
             if self.online:
                 hint = ("追加連装（オンライン）でも、出典を示せる材料は"
                         "引けませんでした。関連する本や資料が手元にあれば、"
@@ -1199,14 +1621,18 @@ class AisAgent:
                 "ts": started.isoformat(timespec="seconds"),
                 "agent": NAME, "version": VERSION, "lineage": LINEAGE,
                 "form": FORM, "mode": mode,
-                "question": question, "ok": True, "outcome": "unknown",
+                "question": question, "question_type": qtype_info,
+                "ok": True, "outcome": "unknown",
                 "route": "unknown", "provider_name": "（生成なし・守り）",
                 "model": None, "attempts": attempts,
                 "reasoning": res.get("reasoning"),
                 "knowledge": {"status": knowledge.get("status"),
                               "kind": knowledge.get("kind"),
-                              "diagnosis": knowledge.get("diagnosis")},
-                "guard": {"factual": True, "grounded": False,
+                              "diagnosis": knowledge.get("diagnosis"),
+                              "off_topic": off_topic},
+                "guard": {"factual": factual, "numeric": numeric,
+                          "numeric_reason": nreason,
+                          "grounded": False,
                           "ungrounded_numbers": []},
                 "check": {"claims": 0, "with_source": 0,
                           "missing_count": 0, "missing": []},
@@ -1291,6 +1717,8 @@ class AisAgent:
                 grounded = True
             if material_only:
                 outcome = "material_only"
+            if opinion_material:
+                outcome = "opinion_material"
 
         # 5. 出典を示せる所は示す（引きの引用を末尾に添える）
         citation = (knowledge.get("citation")
@@ -1298,9 +1726,21 @@ class AisAgent:
         if citation and citation not in answer:
             answer = answer + "\n\n" + citation
         if outcome == "general":
-            # 材料に基づかない一般的な答えは、その旨を明示する
+            # 材料に基づかない一般的な答えは、その旨を明示する。
+            # 意見の質問では、意見である事の明示に替える（改良第11版）。
+            if qtype == "opinion":
+                answer = (answer + "\n\n"
+                          "（この答えは、事実の回答ではなく、"
+                          "あかりの意見です）")
+            else:
+                answer = (answer + "\n\n"
+                          "（この答えは、手元の資料に基づかない"
+                          "一般的な答えです）")
+        elif outcome == "answered" and qtype == "opinion":
+            # 材料を踏まえた意見は、意見である事を明示する
             answer = (answer + "\n\n"
-                      "（この答えは、手元の資料に基づかない一般的な答えです）")
+                      "（この答えは、引いた資料を踏まえた、"
+                      "あかりの意見です）")
 
         # 改良第8版：質問の流れで関係がある時だけ、勧めを提案として
         # 一度だけ添える（目印つき。関係のない場面では出ない）。
@@ -1315,14 +1755,17 @@ class AisAgent:
         rec = {
             "ts": started.isoformat(timespec="seconds"),
             "agent": NAME, "version": VERSION, "lineage": LINEAGE,
-            "form": FORM, "mode": mode,
-            "question": question, "ok": True, "outcome": outcome,
+            "form": FORM, "mode": mode, "pipeline": PIPELINE,
+            "question": question, "question_type": qtype_info,
+            "ok": True, "outcome": outcome,
             "route": res.get("route"),
             "provider_name": res.get("provider_name"),
             "model": res.get("model"),
             "attempts": attempts,
             "reasoning": res.get("reasoning"),
-            "guard": {"factual": factual, "grounded": grounded,
+            "guard": {"factual": factual, "numeric": numeric,
+                      "numeric_reason": nreason,
+                      "grounded": grounded,
                       "ungrounded_numbers": ung,
                       "content_overlap": overlap,
                       "stage_leaks_removed": leaks_removed},
@@ -1333,6 +1776,7 @@ class AisAgent:
                 "title": knowledge.get("title"),
                 "citation": citation,
                 "diagnosis": knowledge.get("diagnosis"),
+                "off_topic": off_topic,
             },
             # 第1版との互換のため、カプセルの時は capsule の節も残す
             "capsule": {
@@ -1396,6 +1840,10 @@ def format_result(rec):
                          "生成の答えを出さず材料を示しました）")
     elif outcome == "material_only":
         lines.append("（材料提示: 生成が止まったため、引いた材料をそのまま示しました）")
+    elif outcome == "opinion_material":
+        lines.append("（意見: まとめる事ができなかったため、考える材料として資料を示しました）")
+    elif outcome == "opinion_no_material":
+        lines.append("（意見: 材料が無いため、意見は述べませんでした）")
     elif outcome == "general":
         lines.append("（守り: 出典の無い一般的な答えです）")
     chk = rec.get("check", {})
@@ -1405,10 +1853,11 @@ def format_result(rec):
     return "\n".join(lines)
 
 
-__all__ = ["AisAgent", "ReasoningCore", "LocalCapsuleSearch",
+__all__ = ["PIPELINE", "AisAgent", "ReasoningCore", "LocalCapsuleSearch",
            "TextbookSearch", "PointsSearch", "EngineProvider",
            "build_reasoning_engine", "heuristic_titles", "format_result",
-           "looks_factual", "is_private_fact", "extract_numbers",
+           "looks_factual", "looks_numeric", "numeric_reason",
+           "is_private_fact", "classify_question_type", "extract_numbers",
            "ungrounded_numbers", "content_tokens", "material_overlap",
            "clean_stage_leaks",
            "NAME", "LINEAGE", "FORM", "VERSION"]
